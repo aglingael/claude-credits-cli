@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interface plein écran pour claude_chat.py (Textual)."""
+"""Full-screen Textual interface for Claude Credits CLI."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from . import core
 
 
 class Composer(TextArea):
-    """Entrée envoie ; Maj+Entrée (ou Ctrl+O) insère une ligne."""
+    """Enter sends; Shift+Enter (or Ctrl+O) inserts a newline."""
 
     class Submitted(Message):
         pass
@@ -108,9 +108,9 @@ class SessionPicker(ModalScreen[str | None]):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="picker"):
-            yield Label("Reprendre une session · tous les projets et worktrees · Échap pour fermer")
-            yield Button("Tous les projets", id="scope")
-            yield Input(placeholder="Filtrer par titre ou dossier", id="filter")
+            yield Label("Resume a session · all projects and worktrees · Esc to close")
+            yield Button("All projects", id="scope")
+            yield Input(placeholder="Filter by title or directory", id="filter")
             yield OptionList(id="session-list")
 
     def on_mount(self) -> None:
@@ -134,7 +134,7 @@ class SessionPicker(ModalScreen[str | None]):
             worktree = "  ·  worktree" if inside_claude_worktree or (path / ".git").is_file() else ""
             date = datetime.fromtimestamp(session.last_modified / 1000).strftime("%d/%m %H:%M")
             branch = f"  ·  {session.git_branch}" if session.git_branch else ""
-            summary = " ".join((session.summary or "(sans titre)").split())[:65]
+            summary = " ".join((session.summary or "(untitled)").split())[:65]
             label = f"{date}  [{project}] {summary}  ·  {cwd}{branch}{worktree}  ·  {session.session_id[:8]}"
             searchable = f"{label} {session.session_id}"
             if query.casefold() in searchable.casefold():
@@ -144,7 +144,7 @@ class SessionPicker(ModalScreen[str | None]):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "scope":
             self.current_only = not self.current_only
-            event.button.label = "Projet courant + worktrees" if self.current_only else "Tous les projets"
+            event.button.label = "Current project + worktrees" if self.current_only else "All projects"
             if self.current_only and self.project_sessions is None:
                 self.project_sessions = list_sessions(directory=str(self.app.state.cwd),
                                                       limit=150, include_worktrees=True)
@@ -180,11 +180,11 @@ class ApprovalScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="approval"):
-            yield Label(f"Autoriser Claude à utiliser {self.tool} ?")
+            yield Label(f"Allow Claude to use {self.tool}?")
             yield Static(json.dumps(self.tool_input, ensure_ascii=False, indent=2), id="approval-detail")
             with Horizontal(id="approval-buttons"):
-                yield Button("Autoriser une fois", id="allow", variant="success")
-                yield Button("Refuser", id="deny", variant="error")
+                yield Button("Allow once", id="allow", variant="success")
+                yield Button("Deny", id="deny", variant="error")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(event.button.id == "allow")
@@ -207,14 +207,14 @@ class QuestionScreen(ModalScreen[str | None]):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="question-card"):
-            yield Label(self.question.get("question", "Question de Claude"))
+            yield Label(self.question.get("question", "Question from Claude"))
             options = self.question.get("options", [])
             lines = [f"{index}. {option.get('label', '')} — {option.get('description', '')}"
                      for index, option in enumerate(options, 1)]
             yield Static("\n".join(lines), id="question-options")
-            yield Input(placeholder="Numéro, numéros séparés par une virgule, ou texte libre", id="answer")
-            yield Button("Répondre", id="answer-button", variant="primary")
-            yield Button("Annuler", id="cancel-question")
+            yield Input(placeholder="Number, comma-separated numbers, or free text", id="answer")
+            yield Button("Answer", id="answer-button", variant="primary")
+            yield Button("Cancel", id="cancel-question")
 
     def on_mount(self) -> None:
         self.query_one("#answer", Input).focus()
@@ -259,12 +259,12 @@ class ClaudeChatApp(App):
     #hint { height: 1; padding: 0 1; color: $text-muted; }
     """
     BINDINGS = [
-        Binding("ctrl+s", "send", "Envoyer", show=False, priority=True),
-        Binding("ctrl+c", "cancel", "Interrompre", priority=True),
-        Binding("ctrl+q", "quit", "Quitter", priority=True),
+        Binding("ctrl+s", "send", "Send", show=False, priority=True),
+        Binding("ctrl+c", "cancel", "Interrupt", priority=True),
+        Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("f2", "sessions", "Sessions"),
-        Binding("pageup", "older", "Remonter"),
-        Binding("pagedown", "newer", "Descendre"),
+        Binding("pageup", "older", "Scroll up"),
+        Binding("pagedown", "newer", "Scroll down"),
     ]
 
     def __init__(self, args) -> None:
@@ -299,10 +299,10 @@ class ClaudeChatApp(App):
         yield Static(id="status")
         yield VerticalScroll(id="conversation")
         with Horizontal(id="composer-row"):
-            yield Composer(placeholder="Écris ici · Entrée pour envoyer · Maj+Entrée pour une nouvelle ligne",
+            yield Composer(placeholder="Type here · Enter to send · Shift+Enter for a new line",
                            id="composer", soft_wrap=True)
-            yield Button("Envoyer", id="send", variant="primary")
-        yield Static("Entrée envoyer · Maj+Entrée ligne (Ctrl+O si indisponible) · F2 sessions · Ctrl+Q quitter", id="hint")
+            yield Button("Send", id="send", variant="primary")
+        yield Static("Enter send · Shift+Enter newline (Ctrl+O fallback) · F2 sessions · Ctrl+Q quit", id="hint")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -313,18 +313,18 @@ class ClaudeChatApp(App):
         elif self.pick_at_start:
             self.action_sessions()
         else:
-            self.add_note("Conversation prête. Les commandes du shell restent derrière cette interface.")
+            self.add_note("Ready to chat. Previous shell commands remain in your terminal.")
             if self.starting_balance is None:
-                self.add_note("Solde réel : https://platform.claude.com/settings/billing · /balance USD pour une estimation locale")
+                self.add_note("Actual balance: https://platform.claude.com/settings/billing · /balance USD for a local estimate")
 
     def update_status(self) -> None:
-        session = (self.state.session_id or "nouvelle")[:8]
-        model = self.state.model or "défaut"
-        balance = (f"solde estimé ${self.starting_balance - self.tool_spend:.4f}"
-                   if self.starting_balance is not None else "solde réel : Console ↗")
+        session = (self.state.session_id or "new")[:8]
+        model = self.state.model or "default"
+        balance = (f"estimated balance ${self.starting_balance - self.tool_spend:.4f}"
+                   if self.starting_balance is not None else "actual balance: Console ↗")
         self.query_one("#status", Static).update(
             f"{self.state.cwd}  ·  {model}  ·  {self.state.permission_mode}  ·  "
-            f"session {session}  ·  dépensé ici ${self.tool_spend:.4f}  ·  {balance}")
+            f"session {session}  ·  spent here ${self.tool_spend:.4f}  ·  {balance}")
 
     def add_note(self, value: str, style: str = "tool") -> None:
         self.query_one("#conversation", VerticalScroll).mount(Static(value, classes=style))
@@ -333,7 +333,7 @@ class ClaudeChatApp(App):
     def add_message(self, role: str, value: str) -> Markdown:
         area = self.query_one("#conversation", VerticalScroll)
         classes = "user" if role == "user" else "assistant"
-        area.mount(Static("Vous" if role == "user" else "Claude", classes=f"speaker {classes}-label"))
+        area.mount(Static("You" if role == "user" else "Claude", classes=f"speaker {classes}-label"))
         widget = Markdown(value or " ", classes=f"message {classes}-message")
         area.mount(widget)
         self.scroll_if_following()
@@ -392,7 +392,7 @@ class ClaudeChatApp(App):
 
     def action_send(self) -> None:
         if self.busy:
-            self.notify("Réponse en cours. Ctrl+C pour interrompre.", severity="warning")
+            self.notify("A response is in progress. Press Ctrl+C to interrupt.", severity="warning")
             return
         composer = self.query_one("#composer", TextArea)
         prompt = composer.text.strip()
@@ -406,7 +406,7 @@ class ClaudeChatApp(App):
         if "\n" not in prompt and prompt.startswith("/") and self.command(prompt):
             return
         self.add_message("user", prompt)
-        self.current_reply = self.add_message("assistant", "⠋ Réflexion…")
+        self.current_reply = self.add_message("assistant", "⠋ Thinking…")
         self.reply_text = ""
         self._streamed = False
         self._tools.clear()
@@ -421,7 +421,7 @@ class ClaudeChatApp(App):
             self.state.process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
             self.state.process.stdin.flush()
         except (BrokenPipeError, OSError, AttributeError):
-            self.finish_error("Claude s'est arrêté avant de recevoir le message.")
+            self.finish_error("Claude stopped before receiving the message.")
 
     def start_process(self, generation: int) -> None:
         command = core.worker_command(self.state)
@@ -446,7 +446,7 @@ class ClaudeChatApp(App):
                 self.call_from_thread(self.receive_event, process, event)
             self.call_from_thread(self.process_ended, process)
         except (RuntimeError, ValueError):
-            pass  # l'interface est déjà fermée
+            pass  # The interface is already closed.
 
     def read_errors(self, process: subprocess.Popen) -> None:
         try:
@@ -467,7 +467,7 @@ class ClaudeChatApp(App):
             if event.get("tool") == "AskUserQuestion":
                 self.ask_questions(process, event)
             else:
-                self.push_screen(ApprovalScreen(event.get("tool", "outil"), event.get("input") or {}),
+                self.push_screen(ApprovalScreen(event.get("tool", "tool"), event.get("input") or {}),
                                  lambda allowed: self.answer_permission(process, event["request_id"], allowed))
         elif kind == "stream_event":
             delta = event.get("event", {}).get("delta", {})
@@ -480,7 +480,7 @@ class ClaudeChatApp(App):
         elif kind == "assistant":
             for block in event.get("message", {}).get("content", []):
                 if isinstance(block, dict) and block.get("type") == "tool_use":
-                    name = block.get("name", "outil")
+                    name = block.get("name", "tool")
                     if block.get("id"):
                         self._tools[block["id"]] = name
                     detail = core.tool_summary(block)
@@ -488,8 +488,8 @@ class ClaudeChatApp(App):
         elif kind == "user":
             for block in event.get("message", {}).get("content", []):
                 if isinstance(block, dict) and block.get("type") == "tool_result":
-                    name = self._tools.pop(block.get("tool_use_id"), "outil")
-                    self.add_note(f"{'✗' if block.get('is_error') else '✓'} {name} terminé")
+                    name = self._tools.pop(block.get("tool_use_id"), "tool")
+                    self.add_note(f"{'✗' if block.get('is_error') else '✓'} {name} completed")
         elif kind == "result":
             if not self._streamed or event.get("is_error"):
                 text = event.get("result", "")
@@ -498,11 +498,11 @@ class ClaudeChatApp(App):
                     self.current_reply.update(text)
             self.last_response = self.reply_text
             if event.get("is_error"):
-                self.add_note("Erreur Claude", "cost")
+                self.add_note("Claude error", "cost")
             cost = event.get("total_cost_usd")
             if isinstance(cost, (int, float)) and cost >= 0:
                 if self.previous_process_total is None:
-                    # Une session reprise sans coût enregistré ne donne pas de base fiable.
+                    # A resumed session without recorded costs has no reliable baseline.
                     delta = cost if not self.initial_session else None
                 else:
                     delta = cost - self.previous_process_total if cost >= self.previous_process_total else None
@@ -510,11 +510,11 @@ class ClaudeChatApp(App):
                 self.current_process_has_results = True
                 if delta is not None:
                     self.tool_spend += delta
-                    self.add_note(f"◈ Réponse ${delta:.4f}  ·  total dans cet outil ${self.tool_spend:.4f}"
-                                  + (f"  ·  reste estimé ${self.starting_balance - self.tool_spend:.4f}"
-                                     if self.starting_balance is not None else "  ·  solde réel : Console ↗"), "cost")
+                    self.add_note(f"◈ Response ${delta:.4f}  ·  total in this tool ${self.tool_spend:.4f}"
+                                  + (f"  ·  estimated remaining ${self.starting_balance - self.tool_spend:.4f}"
+                                     if self.starting_balance is not None else "  ·  actual balance: Console ↗"), "cost")
                 else:
-                    self.add_note(f"◈ Total Claude ${cost:.4f} · coût de ce tour indisponible après reprise", "cost")
+                    self.add_note(f"◈ Claude total ${cost:.4f} · turn cost unavailable after resuming", "cost")
             self.add_note(f"{time.monotonic() - self._started_at:.1f}s  ·  session {self.state.session_id or '?'}")
             self.busy = False
             self.update_status()
@@ -548,14 +548,14 @@ class ClaudeChatApp(App):
         try:
             process.stdin.write(json.dumps(response) + "\n")
             process.stdin.flush()
-            self.add_note("✓ Réponse transmise" if answers is not None else
-                          ("✓ Action autorisée" if allowed else "✗ Action refusée"))
+            self.add_note("✓ Answer sent" if answers is not None else
+                          ("✓ Action allowed" if allowed else "✗ Action denied"))
         except (BrokenPipeError, OSError, AttributeError):
-            self.finish_error("Impossible de répondre à la demande d'autorisation.")
+            self.finish_error("Could not respond to the permission request.")
 
     def process_ended(self, process: subprocess.Popen) -> None:
         if process is self.state.process and self.busy:
-            self.finish_error("Claude s'est arrêté avant la fin de la réponse.")
+            self.finish_error("Claude stopped before completing the response.")
 
     def finish_error(self, message: str) -> None:
         self.busy = False
@@ -592,7 +592,7 @@ class ClaudeChatApp(App):
             self._generation += 1
             self.close_process(force=True)
             self.busy = False
-            self.add_note("Réponse interrompue · la session reprendra au prochain message.")
+            self.add_note("Response interrupted · the session will resume with the next message.")
         else:
             self.query_one("#composer", TextArea).clear()
 
@@ -607,8 +607,8 @@ class ClaudeChatApp(App):
         command, _, value = prompt.partition(" ")
         value = value.strip()
         if command == "/help":
-            self.add_note("/sessions · /resume ID · /new · /model NOM · /effort NIVEAU · "
-                          "/mode MODE · /cwd DOSSIER · /cost · /balance USD · /copy · /exit")
+            self.add_note("/sessions · /resume ID · /new · /model NAME · /effort LEVEL · "
+                          "/mode MODE · /cwd DIRECTORY · /cost · /balance USD · /copy · /exit")
         elif command == "/sessions":
             self.action_sessions()
         elif command == "/resume":
@@ -621,22 +621,22 @@ class ClaudeChatApp(App):
             self.state.session_id = None
             self.initial_session = None
             self.query_one("#conversation", VerticalScroll).remove_children()
-            self.add_note("Nouvelle conversation prête.")
+            self.add_note("New conversation ready.")
             self.update_status()
         elif command in ("/model", "/effort", "/mode", "/cwd"):
             if not value:
-                self.add_note(f"Valeur requise pour {command}.")
+                self.add_note(f"A value is required for {command}.")
                 return True
             if command == "/effort" and value not in ("low", "medium", "high", "xhigh", "max"):
-                self.add_note("Effort : low, medium, high, xhigh, max")
+                self.add_note("Effort: low, medium, high, xhigh, max")
                 return True
             if command == "/mode" and value not in ("manual", "acceptEdits", "auto", "dontAsk", "plan"):
-                self.add_note("Mode : manual, acceptEdits, auto, dontAsk, plan")
+                self.add_note("Mode: manual, acceptEdits, auto, dontAsk, plan")
                 return True
             if command == "/cwd":
                 path = Path(value).expanduser().resolve()
                 if not path.is_dir():
-                    self.add_note("Dossier introuvable.")
+                    self.add_note("Directory not found.")
                     return True
             self.close_process()
             if command == "/model": self.state.model = value
@@ -646,29 +646,29 @@ class ClaudeChatApp(App):
                 self.state.cwd = path
                 self.state.session_id = None
                 self.initial_session = None
-            self.add_note(f"{command[1:]} : {value}")
+            self.add_note(f"{command[1:]}: {value}")
             self.update_status()
         elif command == "/cost":
-            self.add_note(f"Dépensé dans cet outil : ${self.tool_spend:.4f} · "
-                          + (f"reste estimé : ${self.starting_balance - self.tool_spend:.4f}"
+            self.add_note(f"Spent in this tool: ${self.tool_spend:.4f} · "
+                          + (f"estimated remaining: ${self.starting_balance - self.tool_spend:.4f}"
                              if self.starting_balance is not None else
-                             "solde réel : https://platform.claude.com/settings/billing"))
+                             "actual balance: https://platform.claude.com/settings/billing"))
         elif command == "/balance":
             try:
                 amount = float(value)
                 if amount < 0: raise ValueError
             except ValueError:
-                self.add_note("Usage : /balance 42.50 (montant de départ en USD)")
+                self.add_note("Usage: /balance 42.50 (starting amount in USD)")
                 return True
             self.starting_balance = amount
-            self.add_note("Solde estimé activé · les autres usages et crédits expirés ne sont pas inclus.")
+            self.add_note("Estimated balance enabled · other usage and expired credits are not included.")
             self.update_status()
         elif command == "/copy":
             if self.last_response:
                 self.copy_selected(self.last_response)
-                self.add_note("Dernière réponse copiée.")
+                self.add_note("Last response copied.")
             else:
-                self.add_note("Aucune réponse à copier.")
+                self.add_note("No response to copy.")
         elif command == "/exit":
             self.action_quit()
         else:
@@ -677,7 +677,7 @@ class ClaudeChatApp(App):
 
     def action_sessions(self) -> None:
         if self.busy:
-            self.notify("Attends la fin de la réponse.")
+            self.notify("Wait for the response to finish.")
             return
         self.push_screen(SessionPicker(), self.session_chosen)
 
@@ -698,9 +698,9 @@ class ClaudeChatApp(App):
         if previous:
             for role, content in previous:
                 self.add_message(role, content)
-            self.add_note(f"{len(previous)} messages précédents chargés · session {session_id}")
+            self.add_note(f"{len(previous)} previous messages loaded · session {session_id}")
         else:
-            self.add_note(f"Session {session_id} · historique local indisponible")
+            self.add_note(f"Session {session_id} · local history unavailable")
         self.update_status()
         self.query_one("#composer", TextArea).focus()
 
@@ -708,10 +708,10 @@ class ClaudeChatApp(App):
 def run(args) -> int:
     from .auth import ensure_interactive
     if not ensure_interactive():
-        raise RuntimeError("Clé API absente. Lance `claude-credits auth login` ou définis ANTHROPIC_API_KEY.")
+        raise RuntimeError("No API key found. Run `claude-credits auth login` or set ANTHROPIC_API_KEY.")
     app = ClaudeChatApp(args)
     if not app.state.cwd.is_dir():
-        raise RuntimeError(f"Dossier introuvable : {app.state.cwd}")
+        raise RuntimeError(f"Directory not found: {app.state.cwd}")
     app.run()
     return 0
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Agent de code terminal utilisant le Claude Agent SDK et les crédits API.
+"""Terminal coding agent using the Claude Agent SDK and API credits.
 
-La clé API vient de l'environnement ou du coffre sécurisé du système.
+The API key comes from the environment or the system keyring.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import unicodedata
 import uuid
 
 try:
-    import readline  # Active les flèches haut/bas pour l'historique de cette session.
+    import readline  # Enable Up/Down navigation through this session's input history.
 except ImportError:
     readline = None
 
@@ -62,7 +62,7 @@ def colored(value, code):
 
 
 class MarkdownStream:
-    """Rend le Markdown par ligne, même si les marqueurs arrivent en morceaux."""
+    """Render Markdown line by line, even when markers arrive in chunks."""
 
     INLINE = re.compile(
         r"(?<!\\)(`[^`]+`|\[[^]]+\]\([^)]+\)|</?u>|\*\*\*|___|\*\*|__|~~|\*|_)"
@@ -80,8 +80,8 @@ class MarkdownStream:
         while "\n" in self.pending:
             line, self.pending = self.pending.split("\n", 1)
             self.consume_line(line)
-        # Les longs paragraphes arrivent parfois sans retour à la ligne.
-        # Afficher une portion complète évite de faire attendre le prochain saut de ligne.
+        # Long paragraphs can arrive without newlines.
+        # Render a complete chunk instead of waiting for the next newline.
         if (len(self.pending) > 120 and not self.code and not self.table_rows
                 and self.table_header is None and "|" not in self.pending
                 and not re.match(r"^\s*(?:#|>|[-*+]\s|\d+\.\s|```)", self.pending)):
@@ -118,7 +118,7 @@ class MarkdownStream:
 
     @classmethod
     def fit(cls, text, width):
-        # Limiter la largeur sans casser les séquences ANSI.
+        # Limit width without breaking ANSI sequences.
         tokens = re.split(r"(\033\[[0-9;]*m)", text)
         result, used = [], 0
         full = cls.visible_width(text)
@@ -201,7 +201,7 @@ class MarkdownStream:
         for row in rendered[1:]:
             print(row_text(row), flush=True)
         if self.table_more:
-            print(colored(f"… {self.table_more} ligne(s) supplémentaires non affichées", "2"), flush=True)
+            print(colored(f"… {self.table_more} additional row(s) not shown", "2"), flush=True)
         print(border("└", "┴", "┘"), flush=True)
         self.table_rows = []
         self.table_more = 0
@@ -293,7 +293,7 @@ class MarkdownStream:
 
 
 class WaitIndicator:
-    """Indicateur discret pendant l'attente de la première sortie utile."""
+    """Show a subtle indicator while waiting for the first useful output."""
 
     FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -315,7 +315,7 @@ class WaitIndicator:
         while not self.stop_event.wait(0.12):
             elapsed = time.monotonic() - start
             print("\r\033[2K" + colored(self.FRAMES[index % len(self.FRAMES)], "1;35") +
-                  colored(f"  Claude réfléchit… {elapsed:.0f}s", "2"), end="", flush=True)
+                  colored(f"  Claude is thinking… {elapsed:.0f}s", "2"), end="", flush=True)
             index += 1
 
     def stop(self):
@@ -397,26 +397,26 @@ def find_sessions(query):
         print(f"{session.session_id} | {session.summary} | {session.cwd or '?'}"
               + (f" | {session.git_branch}" if session.git_branch else ""))
     if not sessions:
-        print("Aucune session locale trouvée.")
+        print("No local sessions found.")
     elif len(sessions) > 30:
-        print(f"{len(sessions) - 30} autre(s) résultat(s) non affiché(s). Affinez la recherche.")
+        print(f"{len(sessions) - 30} more result(s) not shown. Refine your search.")
 
 
 def choose_session(query=""):
     sessions = matching_sessions(query)[:20] if query else recent_sessions()
     if not sessions:
-        print("Aucune session locale trouvée.")
+        print("No local sessions found.")
         return None
-    print(colored("Sessions de tous les projets et worktrees :", "1;36"))
+    print(colored("Sessions across all projects and worktrees:", "1;36"))
     for number, session in enumerate(sessions, 1):
-        label = f"{number:2}. {(session.summary or '(sans titre)')[:48]:48}  {session.session_id}"
+        label = f"{number:2}. {(session.summary or '(untitled)')[:48]:48}  {session.session_id}"
         if session.git_branch:
             label += f"  [{session.git_branch}]"
         print(label)
         if session.cwd:
             print(colored(f"    {session.cwd}", "2"))
     try:
-        choice = input(colored("Numéro ou recherche (Entrée pour annuler) > ", "1;36")).strip()
+        choice = input(colored("Number or search (Enter to cancel) > ", "1;36")).strip()
     except (EOFError, KeyboardInterrupt):
         print()
         return None
@@ -425,7 +425,7 @@ def choose_session(query=""):
     if not choice.isdigit():
         return choose_session(choice)
     if not 1 <= int(choice) <= len(sessions):
-        print("Choix invalide.")
+        print("Invalid choice.")
         return None
     return sessions[int(choice) - 1].session_id
 
@@ -437,7 +437,7 @@ def print_stderr(stream):
 
 def read_prompt():
     try:
-        prompt = input(colored("Vous > ", "1;36"))
+        prompt = input(colored("You > ", "1;36"))
     except (EOFError, KeyboardInterrupt):
         print()
         return None
@@ -446,16 +446,16 @@ def read_prompt():
     if prompt.strip() != "/multi":
         return prompt
 
-    print(colored("Saisie multiligne — /send sur une ligne pour envoyer, /cancel pour annuler.", "2"))
+    print(colored("Multiline input — type /send on a new line to send, or /cancel to cancel.", "2"))
     lines = []
     while True:
         try:
             line = input(colored("  │ ", "2;36"))
         except (EOFError, KeyboardInterrupt):
-            print("\nMessage annulé.")
+            print("\nMessage cancelled.")
             return ""
         if line == "/cancel":
-            print("Message annulé.")
+            print("Message cancelled.")
             return ""
         if line == "/send":
             return "\n".join(lines)
@@ -513,8 +513,8 @@ def set_session(state, session_id):
         if saved_cwd and Path(saved_cwd).is_dir():
             state.cwd = Path(saved_cwd)
     else:
-        print(colored("Session absente de l'historique local ; tentative avec le dossier actuel.", "33"))
-    print(colored(f"Session : {session_id}  |  dossier : {state.cwd}", "2"))
+        print(colored("Session not found in local history; trying the current directory.", "33"))
+    print(colored(f"Session: {session_id}  |  directory: {state.cwd}", "2"))
 
 
 def start_process(state):
@@ -541,34 +541,34 @@ def worker_command(state):
 
 
 def show_status(state):
-    print(colored(f"Session : {state.session_id or 'nouvelle'}", "2"))
-    print(colored(f"Dossier : {state.cwd}", "2"))
-    print(colored(f"Modèle : {state.model or 'défaut'}  |  Effort : {state.effort or 'défaut'}", "2"))
-    print(colored(f"Permissions : {state.permission_mode or 'défaut Claude'}", "2"))
+    print(colored(f"Session: {state.session_id or 'new'}", "2"))
+    print(colored(f"Directory: {state.cwd}", "2"))
+    print(colored(f"Model: {state.model or 'default'}  |  Effort: {state.effort or 'default'}", "2"))
+    print(colored(f"Permissions: {state.permission_mode or 'Claude default'}", "2"))
     if state.max_budget_usd is not None:
-        print(colored(f"Plafond par processus : USD {state.max_budget_usd:.2f}", "2"))
+        print(colored(f"Per-process limit: USD {state.max_budget_usd:.2f}", "2"))
     if state.last_cost_usd is not None:
-        print(colored(f"Dernière réponse : USD {state.last_cost_usd:.4f}", "2"))
-    print(colored(f"Dépensé dans cet outil : USD {state.spent_usd:.4f}", "2"))
+        print(colored(f"Last response: USD {state.last_cost_usd:.4f}", "2"))
+    print(colored(f"Spent in this tool: USD {state.spent_usd:.4f}", "2"))
     if state.starting_balance_usd is not None:
-        print(colored(f"Solde estimé : USD {state.starting_balance_usd - state.spent_usd:.4f}", "2"))
+        print(colored(f"Estimated balance: USD {state.starting_balance_usd - state.spent_usd:.4f}", "2"))
 
 
 def local_command(prompt, state):
     command, _, value = prompt.strip().partition(" ")
     value = value.strip()
     if command == "/help":
-        print("Commandes : /multi, /sessions [recherche], /resume [ID], /new, /clear,")
-        print("            /model NOM, /effort NIVEAU, /mode MODE, /cwd DOSSIER,")
+        print("Commands: /multi, /sessions [search], /resume [ID], /new, /clear,")
+        print("            /model NAME, /effort LEVEL, /mode MODE, /cwd DIRECTORY,")
         print("            /status, /cost, /copy, /exit")
-        print("Les autres commandes /... sont transmises à Claude.")
+        print("Other /... commands are forwarded to Claude.")
     elif command == "/status":
         show_status(state)
     elif command == "/cost":
         if state.last_cost_usd is None:
-            print("Aucun coût reçu pour cette session.")
+            print("No cost reported for this session.")
         else:
-            print(colored(f"Dernière réponse : USD {state.last_cost_usd:.4f}  |  dépensé ici : USD {state.spent_usd:.4f}", "2"))
+            print(colored(f"Last response: USD {state.last_cost_usd:.4f}  |  spent here: USD {state.spent_usd:.4f}", "2"))
     elif command in ("/sessions", "/resume"):
         selected = value if command == "/resume" and value else choose_session(
             value if command == "/sessions" else "")
@@ -578,28 +578,28 @@ def local_command(prompt, state):
         close_process(state)
         state.session_id = None
         state.last_response = ""
-        print(colored("Nouvelle session au prochain message.", "2"))
+        print(colored("New session will start with the next message.", "2"))
     elif command == "/model":
         if value:
             close_process(state)
             state.model = value
-            print(colored(f"Modèle : {value}", "2"))
+            print(colored(f"Model: {value}", "2"))
         else:
-            print(f"Modèle actuel : {state.model or 'défaut'}")
+            print(f"Current model: {state.model or 'default'}")
     elif command == "/effort":
         if value in ("low", "medium", "high", "xhigh", "max"):
             close_process(state)
             state.effort = value
-            print(colored(f"Effort : {value}", "2"))
+            print(colored(f"Effort: {value}", "2"))
         else:
-            print("Niveaux : low, medium, high, xhigh, max")
+            print("Levels: low, medium, high, xhigh, max")
     elif command == "/mode":
         if value in ("manual", "acceptEdits", "auto", "dontAsk", "plan"):
             close_process(state)
             state.permission_mode = value
-            print(colored(f"Permissions : {value}", "2"))
+            print(colored(f"Permissions: {value}", "2"))
         else:
-            print("Modes : manual, acceptEdits, auto, dontAsk, plan")
+            print("Modes: manual, acceptEdits, auto, dontAsk, plan")
     elif command == "/cwd":
         if value:
             directory = Path(value).expanduser().resolve()
@@ -607,19 +607,19 @@ def local_command(prompt, state):
                 close_process(state)
                 state.cwd = directory
                 state.session_id = None
-                print(colored(f"Dossier : {directory}  |  nouvelle session", "2"))
+                print(colored(f"Directory: {directory}  |  new session", "2"))
             else:
-                print("Dossier introuvable.")
+                print("Directory not found.")
         else:
-            print(f"Dossier : {state.cwd}")
+            print(f"Directory: {state.cwd}")
     elif command == "/copy":
         if not state.last_response:
-            print("Aucune réponse à copier.")
+            print("No response to copy.")
         elif shutil.which("pbcopy"):
             subprocess.run(["pbcopy"], input=state.last_response, text=True, check=True)
-            print(colored("Dernière réponse copiée.", "2"))
+            print(colored("Last response copied.", "2"))
         else:
-            print("Presse-papiers non disponible sur ce système.")
+            print("Clipboard unavailable on this system.")
     else:
         return False
     return True
@@ -638,7 +638,7 @@ def tool_summary(block):
 
 
 def parse_question_answer(response: str, options: list[dict]) -> str | list[str]:
-    """Convertit un ou plusieurs numéros en libellés ; conserve le texte libre."""
+    """Convert one or more option numbers to labels; preserve free text."""
     try:
         indices = [int(part.strip()) - 1 for part in response.split(",")]
     except ValueError:
@@ -652,7 +652,7 @@ def parse_question_answer(response: str, options: list[dict]) -> str | list[str]
 def chat(args):
     from .auth import ensure_interactive
     if not ensure_interactive():
-        raise RuntimeError("Clé API absente. Lance `claude-credits auth login` ou définis ANTHROPIC_API_KEY.")
+        raise RuntimeError("No API key found. Run `claude-credits auth login` or set ANTHROPIC_API_KEY.")
 
     state = ChatState(
         cwd=Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd(),
@@ -661,7 +661,7 @@ def chat(args):
         starting_balance_usd=args.starting_balance_usd,
     )
     if not state.cwd.is_dir():
-        raise RuntimeError(f"Dossier introuvable : {state.cwd}")
+        raise RuntimeError(f"Directory not found: {state.cwd}")
     if args.resume:
         set_session(state, args.resume)
     elif args.sessions:
@@ -669,10 +669,10 @@ def chat(args):
         if selected:
             set_session(state, selected)
 
-    print(colored("Claude Credits CLI", "1;35") + colored(f"  |  dossier : {state.cwd}  |  mode : {state.permission_mode}", "2"))
-    print(colored("Tape /help pour les commandes ; flèche haut pour rappeler un message.", "2"))
+    print(colored("Claude Credits CLI", "1;35") + colored(f"  |  directory: {state.cwd}  |  mode: {state.permission_mode}", "2"))
+    print(colored("Type /help for commands; press Up to recall a message.", "2"))
     if state.max_budget_usd is not None:
-        print(colored(f"Plafond par processus : USD {state.max_budget_usd:.2f}", "2"))
+        print(colored(f"Per-process limit: USD {state.max_budget_usd:.2f}", "2"))
     print()
 
     try:
@@ -691,7 +691,7 @@ def chat(args):
                 state.process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
                 state.process.stdin.flush()
             except (BrokenPipeError, OSError):
-                print("Claude s'est arrêté avant de recevoir le message.", file=sys.stderr)
+                print("Claude stopped before receiving the message.", file=sys.stderr)
                 close_process(state, force=True)
                 continue
 
@@ -709,15 +709,15 @@ def chat(args):
                     indicator.stop()
                     renderer.finish()
                     if state.session_id:
-                        print("\n[Réponse interrompue ; session reprise au prochain message]")
+                        print("\n[Response interrupted; session resumes with the next message]")
                     else:
-                        print("\n[Réponse interrompue avant réception de l'identifiant de session]")
+                        print("\n[Response interrupted before receiving a session ID]")
                     close_process(state, force=True)
                     break
                 if not line:
                     indicator.stop()
                     renderer.finish()
-                    print("\nClaude s'est arrêté avant la fin de la réponse.", file=sys.stderr)
+                    print("\nClaude stopped before completing the response.", file=sys.stderr)
                     close_process(state, force=True)
                     break
                 try:
@@ -741,18 +741,18 @@ def chat(args):
                                 options = question.get("options", [])
                                 for index, option in enumerate(options, 1):
                                     print(f"  {index}. {option.get('label', '')} — {option.get('description', '')}")
-                                print("Numéro(s) séparé(s) par une virgule, ou texte libre.")
+                                print("Comma-separated number(s), or free text.")
                                 answers[question["question"]] = parse_question_answer(
-                                    input("Réponse : ").strip(), options)
+                                    input("Answer: ").strip(), options)
                         except (EOFError, KeyboardInterrupt):
                             answers.clear()
                             print()
                         allowed = bool(answers)
                     else:
-                        print(colored(f"\nAutoriser {event.get('tool', 'outil')} ?", "1;33"))
+                        print(colored(f"\nAllow {event.get('tool', 'tool')} ?", "1;33"))
                         print(json.dumps(tool_input, ensure_ascii=False, indent=2))
                         try:
-                            allowed = input("Autoriser une fois ? [o/N] ").strip().lower() in ("o", "oui", "y", "yes")
+                            allowed = input("Allow once? [y/N] ").strip().lower() in ("y", "yes")
                         except (EOFError, KeyboardInterrupt):
                             allowed = False
                             print()
@@ -778,18 +778,18 @@ def chat(args):
                             if block.get("id"):
                                 tools_in_flight[block["id"]] = name
                             detail = tool_summary(block)
-                            label = f"[Outil : {name}]" + (f"  {detail}" if detail else "")
+                            label = f"[Tool: {name}]" + (f"  {detail}" if detail else "")
                             print("\n" + colored(label, "35"), flush=True)
                 elif kind == "user":
                     content = event.get("message", {}).get("content", [])
                     for block in content if isinstance(content, list) else []:
                         if isinstance(block, dict) and block.get("type") == "tool_result":
                             tool_id = block.get("tool_use_id")
-                            name = tools_in_flight.pop(tool_id, "outil")
+                            name = tools_in_flight.pop(tool_id, "tool")
                             if block.get("is_error"):
-                                print(colored(f"[Échec : {name}]", "1;31"), flush=True)
+                                print(colored(f"[Failed: {name}]", "1;31"), flush=True)
                             else:
-                                print(colored(f"[Terminé : {name}]", "2;32"), flush=True)
+                                print(colored(f"[Completed: {name}]", "2;32"), flush=True)
                 elif kind == "result":
                     indicator.stop()
                     renderer.finish()
@@ -800,7 +800,7 @@ def chat(args):
                         response_parts.append(result_text)
                     print()
                     if event.get("is_error"):
-                        print(colored("[Erreur Claude]", "1;31"))
+                        print(colored("[Claude error]", "1;31"))
                     cost = event.get("total_cost_usd")
                     if isinstance(cost, (int, float)):
                         if state.process_total_usd is None:
@@ -811,15 +811,15 @@ def chat(args):
                         if delta is not None:
                             state.last_cost_usd = delta
                             state.spent_usd += delta
-                            label = f"[Réponse : USD {delta:.4f}  |  dépensé ici : USD {state.spent_usd:.4f}"
+                            label = f"[Response: USD {delta:.4f}  |  spent here: USD {state.spent_usd:.4f}"
                             if state.starting_balance_usd is not None:
-                                label += f"  |  reste estimé : USD {state.starting_balance_usd - state.spent_usd:.4f}"
+                                label += f"  |  estimated remaining: USD {state.starting_balance_usd - state.spent_usd:.4f}"
                             print(colored(label + "]", "2"))
                         else:
-                            print(colored(f"[Total Claude : USD {cost:.4f} ; coût du tour indisponible après reprise]", "2"))
-                    print(colored(f"[Durée : {time.monotonic() - started_at:.1f}s]", "2"))
+                            print(colored(f"[Claude total: USD {cost:.4f} ; turn cost unavailable after resuming]", "2"))
+                    print(colored(f"[Duration: {time.monotonic() - started_at:.1f}s]", "2"))
                     if state.session_id:
-                        print(colored(f"[Session : {state.session_id}]", "2"))
+                        print(colored(f"[Session: {state.session_id}]", "2"))
                     print()
                     state.last_response = "".join(response_parts)
                     break
@@ -839,23 +839,23 @@ def main():
                    if command == "resume" and rest and not rest[0].startswith("-")
                    else ["--sessions", *rest])]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--classic", action="store_true", help="utiliser l'affichage classique sans interface plein écran")
-    parser.add_argument("--resume", metavar="ID", help="reprendre une session Agent SDK locale")
-    parser.add_argument("--sessions", action="store_true", help="choisir une session locale au démarrage")
-    parser.add_argument("--find", metavar="TEXTE", help="chercher une session dans l'historique local")
-    parser.add_argument("--cwd", metavar="DOSSIER", help="dossier de travail (sinon celui de la session ou le dossier courant)")
-    parser.add_argument("--model", help="modèle Claude, par exemple sonnet ou opus")
+    parser.add_argument("--classic", action="store_true", help="use the classic output in the current terminal")
+    parser.add_argument("--resume", metavar="ID", help="resume a local Agent SDK session")
+    parser.add_argument("--sessions", action="store_true", help="choose a local session at startup")
+    parser.add_argument("--find", metavar="TEXT", help="search local session history")
+    parser.add_argument("--cwd", metavar="DIRECTORY", help="working directory (defaults to session or current directory)")
+    parser.add_argument("--model", help="Claude model, such as sonnet or opus")
     parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--permission-mode", choices=("manual", "acceptEdits", "auto", "dontAsk", "plan"),
-                        help="mode de permission de l'Agent SDK (manual avec confirmation par défaut)")
-    parser.add_argument("--max-budget-usd", type=float, metavar="USD", help="plafond de coût API pour ce processus Agent SDK")
+                        help="Agent SDK permission mode (manual confirmation by default)")
+    parser.add_argument("--max-budget-usd", type=float, metavar="USD", help="API cost limit for this Agent SDK process")
     parser.add_argument("--starting-balance-usd", type=float, metavar="USD",
-                        help="montant de départ pour estimer le solde restant dans cet outil")
+                        help="starting amount for estimating the remaining balance in this tool")
     args = parser.parse_args()
     if args.max_budget_usd is not None and args.max_budget_usd <= 0:
-        parser.error("--max-budget-usd doit être supérieur à zéro")
+        parser.error("--max-budget-usd must be greater than zero")
     if args.starting_balance_usd is not None and args.starting_balance_usd < 0:
-        parser.error("--starting-balance-usd ne peut pas être négatif")
+        parser.error("--starting-balance-usd cannot be negative")
     try:
         if args.find:
             find_sessions(args.find)
@@ -865,7 +865,7 @@ def main():
             return run(args)
         return chat(args)
     except RuntimeError as error:
-        print(f"Erreur : {error}", file=sys.stderr)
+        print(f"Error: {error}", file=sys.stderr)
         return 1
 
 

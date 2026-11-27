@@ -1,83 +1,83 @@
 <!doctype html>
-<html lang="fr">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Documentation de Claude Credits CLI : installation, crédits API, commandes et aide.">
+  <meta name="description" content="Claude Credits CLI documentation: install, included API credits, commands, and help.">
   <title>Documentation · Claude Credits CLI</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <a class="skip" href="#main">Aller au contenu</a>
+  <a class="skip" href="#main">Skip to content</a>
   <header><div class="bar"><a class="brand" href="#top">▣ Claude Credits CLI <span>/ docs</span></a><a href="https://github.com/aglingael/claude-credits-cli">GitHub ↗</a></div></header>
   <div class="layout" id="top">
-    <nav aria-label="Sommaire"><strong>Guide</strong><a href="#credits">Crédits API</a><a href="#installation">Installation</a><a href="#auth">Clé API</a><a href="#utilisation">Utilisation</a><a href="#commandes">Commandes</a><a href="#raccourcis">Raccourcis</a><a href="#couts">Coûts</a><a href="#faq">Questions fréquentes</a></nav>
+    <nav aria-label="Contents"><strong>Guide</strong><a href="#credits">API credits</a><a href="#installation">Installation</a><a href="#auth">API key</a><a href="#utilisation">Getting started</a><a href="#commandes">Commands</a><a href="#raccourcis">Shortcuts</a><a href="#couts">Costs</a><a href="#faq">FAQ</a></nav>
     <main id="main">
       <section class="hero">
         <div class="kicker">Documentation</div>
-        <h1>Coder avec les crédits API inclus.</h1>
-        <p class="lead">Claude Credits CLI est un agent de code dans le terminal. Il utilise le Claude Agent SDK pour lire et modifier des fichiers, lancer des commandes et discuter dans une interface plein écran.</p>
-        <a class="button" href="#installation">Installer l'outil →</a>
-        <p class="fine">Projet indépendant d'Anthropic. Fonctionne avec une clé API d'une organisation Claude Console.</p>
+        <h1>Code with your included API credits.</h1>
+        <p class="lead">Claude Credits CLI is a terminal coding agent. It uses the Claude Agent SDK to read and edit files, run commands, and chat in a full-screen interface.</p>
+        <a class="button" href="#installation">Install the tool →</a>
+        <p class="fine">Independent project, not affiliated with Anthropic. Requires an API key from a Claude Console organization.</p>
       </section>
       <section id="credits">
-        <div class="kicker">01 · Préparer le compte</div><h2>Activer les crédits API</h2>
-        <p>Les forfaits Claude Max, Ultra et Team éligibles incluent des crédits API. Ils sont versés à une organisation Claude Console liée au forfait.</p>
-        <ol><li>Dans les paramètres de facturation de Claude, activer les crédits API et choisir une organisation Console.</li><li>Vérifier les crédits dans la section « Promotional credits » de la <a href="https://platform.claude.com/settings/billing">facturation Console ↗</a>.</li><li>Créer une clé dans <a href="https://platform.claude.com/settings/keys">API keys ↗</a> au sein de cette organisation.</li></ol>
-        <aside><strong>La clé détermine les crédits utilisés.</strong> Une connexion à claude.ai utilise les limites de l'abonnement. Pour dépenser les crédits API inclus avec cet outil, utiliser une clé de l'organisation Console liée. Les crédits couvrent l'Agent SDK, pas les sessions interactives du CLI Claude Code.</aside>
-        <p class="fine">Source : <a href="https://platform.claude.com/docs/fr/about-claude/api-credits-for-subscribers">documentation Anthropic sur les crédits API ↗</a></p>
+        <div class="kicker">01 · Prepare your account</div><h2>Activate API credits</h2>
+        <p>Eligible Claude Max, Ultra, and Team subscriptions include API credits. They are assigned to a Claude Console organization linked to the subscription.</p>
+        <ol><li>In Claude billing settings, activate API credits and select a Console organization.</li><li>Check the “Promotional credits” section in <a href="https://platform.claude.com/settings/billing">Console billing ↗</a>.</li><li>Create a key under <a href="https://platform.claude.com/settings/keys">API keys ↗</a> in that organization.</li></ol>
+        <aside><strong>Your key determines which credits are used.</strong> Signing in to claude.ai uses subscription limits. To spend included API credits with this tool, use a key from the linked Console organization. These credits cover the Agent SDK, but not interactive sessions in the Claude Code CLI.</aside>
+        <p class="fine">Source: <a href="https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers">Anthropic's API credits documentation ↗</a></p>
       </section>
       <section id="installation">
-        <div class="kicker">02 · Installer</div><h2>Une commande dans le terminal</h2>
-        <p>Python 3.10 ou plus récent est requis. <code>uv</code> ou <code>pipx</code> installe le paquet et ses dépendances dans un environnement isolé. Le CLI <code>claude</code> n'a pas besoin d'être installé séparément.</p>
-        <h3>Avec uv</h3><pre><code>uv tool install git+https://github.com/aglingael/claude-credits-cli.git
+        <div class="kicker">02 · Install</div><h2>One command in your terminal</h2>
+        <p>Python 3.10 or newer is required. <code>uv</code> and <code>pipx</code> install the package and its dependencies in an isolated environment. You do not need to install the separate <code>claude</code> CLI.</p>
+        <h3>With uv</h3><pre><code>uv tool install git+https://github.com/aglingael/claude-credits-cli.git
 claude-credits auth login
 claude-credits</code></pre>
-        <p>Si la commande est introuvable, lancer <code>uv tool update-shell</code>, puis ouvrir un nouveau terminal.</p>
-        <h3>Avec pipx</h3><pre><code>pipx install git+https://github.com/aglingael/claude-credits-cli.git
+        <p>If the command is not found, run <code>uv tool update-shell</code>, then open a new terminal.</p>
+        <h3>With pipx</h3><pre><code>pipx install git+https://github.com/aglingael/claude-credits-cli.git
 claude-credits auth login
 claude-credits</code></pre>
-        <p>Si <code>ANTHROPIC_API_KEY</code> est déjà définie, <code>auth login</code> est facultatif. Pour essayer sans installation permanente :</p>
+        <p>If <code>ANTHROPIC_API_KEY</code> is already set, <code>auth login</code> is optional. To try the tool without a permanent installation:</p>
         <pre><code>uvx --from git+https://github.com/aglingael/claude-credits-cli.git claude-credits</code></pre>
       </section>
       <section id="auth">
-        <div class="kicker">03 · Configurer</div><h2>Clé API</h2>
-        <p><code>claude-credits auth login</code> propose de saisir une clé existante ou d'ouvrir Claude Console pour en créer une. La clé est demandée avec saisie masquée et enregistrée dans le coffre du système, lorsqu'il est disponible.</p>
-        <div class="commands"><div><code>claude-credits auth login</code><span>Configurer la clé.</span></div><div><code>claude-credits auth status</code><span>Afficher sa source sans révéler sa valeur.</span></div><div><code>claude-credits auth logout</code><span>Supprimer la clé du coffre.</span></div><div><code>claude-credits auth --help</code><span>Afficher l'aide d'authentification.</span></div></div>
-        <p>La variable <code>ANTHROPIC_API_KEY</code> est utilisée automatiquement et a priorité sur le coffre. Elle est recommandée si aucun coffre compatible n'est disponible.</p>
+        <div class="kicker">03 · Configure</div><h2>API key</h2>
+        <p><code>claude-credits auth login</code> lets you enter an existing key or open Claude Console to create one. Input is hidden, and the key is saved to the system keyring when available.</p>
+        <div class="commands"><div><code>claude-credits auth login</code><span>Configure a key.</span></div><div><code>claude-credits auth status</code><span>Show the key source without revealing its value.</span></div><div><code>claude-credits auth logout</code><span>Remove a stored key.</span></div><div><code>claude-credits auth --help</code><span>Show authentication help.</span></div></div>
+        <p>The <code>ANTHROPIC_API_KEY</code> environment variable is detected automatically and takes priority over the keyring. Use it if your system has no compatible keyring.</p>
       </section>
       <section id="utilisation">
-        <div class="kicker">04 · Démarrer</div><h2>Sessions et projets</h2>
+        <div class="kicker">04 · Start</div><h2>Sessions and projects</h2>
         <pre><code>claude-credits
-claude-credits --cwd /chemin/vers/projet
+claude-credits --cwd /path/to/project
 claude-credits --sessions
-claude-credits resume ID_DE_SESSION</code></pre>
-        <p>L'interface permet de remonter dans la conversation. Le sélecteur de sessions parcourt plusieurs projets et leurs worktrees. Les réponses affichent titres, emphase, listes, code et tableaux Markdown, ainsi que les appels d'outils.</p>
+claude-credits resume SESSION_ID</code></pre>
+        <p>You can scroll back through the conversation. The session picker searches multiple projects and their worktrees. Responses render Markdown headings, emphasis, lists, code, and tables alongside tool calls.</p>
       </section>
       <section id="commandes">
-        <div class="kicker">05 · Piloter</div><h2>Commandes</h2>
-        <p><code>claude-credits --help</code> affiche les options de lancement. Dans l'interface, <code>/help</code> affiche toutes les commandes interactives.</p>
-        <div class="commands"><div><code>/sessions</code><span>Parcourir les sessions.</span></div><div><code>/resume ID</code><span>Reprendre une session.</span></div><div><code>/new</code><span>Commencer une conversation.</span></div><div><code>/cwd DOSSIER</code><span>Changer le dossier de travail.</span></div><div><code>/model NOM</code><span>Choisir le modèle.</span></div><div><code>/effort NIVEAU</code><span>Régler l'effort.</span></div><div><code>/mode MODE</code><span>Changer les autorisations.</span></div><div><code>/cost</code><span>Afficher le coût suivi.</span></div><div><code>/balance USD</code><span>Définir un solde de départ estimé.</span></div><div><code>/copy</code><span>Copier la dernière réponse.</span></div><div><code>/exit</code><span>Quitter.</span></div></div>
-        <p>Le mode <code>manual</code> demande confirmation pour les actions qui nécessitent une autorisation. Les questions posées par Claude ouvrent un formulaire. Les autres modes sont <code>acceptEdits</code>, <code>auto</code>, <code>dontAsk</code> et <code>plan</code>.</p>
+        <div class="kicker">05 · Control</div><h2>Commands</h2>
+        <p><code>claude-credits --help</code> lists startup options. Inside the interface, <code>/help</code> lists interactive commands.</p>
+        <div class="commands"><div><code>/sessions</code><span>Browse sessions.</span></div><div><code>/resume ID</code><span>Resume a session.</span></div><div><code>/new</code><span>Start a conversation.</span></div><div><code>/cwd DIRECTORY</code><span>Change the working directory.</span></div><div><code>/model NAME</code><span>Choose a model.</span></div><div><code>/effort LEVEL</code><span>Set reasoning effort.</span></div><div><code>/mode MODE</code><span>Change permissions.</span></div><div><code>/cost</code><span>Show tracked spending.</span></div><div><code>/balance USD</code><span>Set an estimated starting balance.</span></div><div><code>/copy</code><span>Copy the last response.</span></div><div><code>/exit</code><span>Quit.</span></div></div>
+        <p>The default <code>manual</code> mode asks for confirmation when an action requires permission. Questions from Claude open a response form. Other modes are <code>acceptEdits</code>, <code>auto</code>, <code>dontAsk</code>, and <code>plan</code>.</p>
       </section>
       <section id="raccourcis">
-        <div class="kicker">06 · Naviguer</div><h2>Raccourcis</h2>
-        <div class="shortcuts"><div><kbd>Entrée</kbd><span>Envoyer</span></div><div><kbd>Maj</kbd> + <kbd>Entrée</kbd><span>Nouvelle ligne</span></div><div><kbd>Ctrl</kbd> + <kbd>O</kbd><span>Nouvelle ligne si Maj+Entrée n'est pas transmis</span></div><div><kbd>↑</kbd> / <kbd>↓</kbd><span>Historique de saisie</span></div><div><kbd>F2</kbd><span>Sessions</span></div><div><kbd>Page ↑</kbd> / <kbd>Page ↓</kbd><span>Parcourir les messages</span></div><div><kbd>Ctrl</kbd> + <kbd>C</kbd><span>Interrompre</span></div><div><kbd>Ctrl</kbd> + <kbd>Q</kbd><span>Quitter</span></div></div>
+        <div class="kicker">06 · Navigate</div><h2>Shortcuts</h2>
+        <div class="shortcuts"><div><kbd>Enter</kbd><span>Send</span></div><div><kbd>Shift</kbd> + <kbd>Enter</kbd><span>New line</span></div><div><kbd>Ctrl</kbd> + <kbd>O</kbd><span>New line if Shift+Enter is unavailable</span></div><div><kbd>↑</kbd> / <kbd>↓</kbd><span>Input history</span></div><div><kbd>F2</kbd><span>Session picker</span></div><div><kbd>Page ↑</kbd> / <kbd>Page ↓</kbd><span>Scroll messages</span></div><div><kbd>Ctrl</kbd> + <kbd>C</kbd><span>Interrupt</span></div><div><kbd>Ctrl</kbd> + <kbd>Q</kbd><span>Quit</span></div></div>
       </section>
       <section id="couts">
-        <div class="kicker">07 · Suivre</div><h2>Coûts et solde</h2>
-        <p>Le coût est affiché après chaque réponse. <code>--starting-balance-usd</code> ou <code>/balance USD</code> permet d'estimer le solde à partir d'un montant saisi manuellement.</p>
+        <div class="kicker">07 · Track</div><h2>Costs and balance</h2>
+        <p>The cost appears after each response. Use <code>--starting-balance-usd</code> or <code>/balance USD</code> to estimate the balance from an amount you enter manually.</p>
         <pre><code>claude-credits --starting-balance-usd 100</code></pre>
-        <p>L'estimation ne tient pas compte des dépenses d'autres applications ni de l'expiration des crédits. Le solde réel se trouve dans la <a href="https://platform.claude.com/settings/billing">facturation Console ↗</a>.</p>
+        <p>This estimate excludes spending in other applications and expired credits. Check your actual balance in <a href="https://platform.claude.com/settings/billing">Console billing ↗</a>.</p>
       </section>
       <section id="faq">
-        <div class="kicker">08 · Réponses rapides</div><h2>Questions fréquentes</h2>
-        <details><summary>Faut-il utiliser auth login avec pipx ?</summary><p>Oui, si aucune clé n'est déjà configurée. La méthode d'installation ne change pas l'authentification. Si <code>ANTHROPIC_API_KEY</code> existe, elle est utilisée automatiquement.</p></details>
-        <details><summary>Peut-on se connecter directement à claude.ai ?</summary><p>Cette connexion n'utilise pas les crédits API inclus. Pour ceux-ci, créer une clé dans l'organisation Claude Console liée au forfait.</p></details>
-        <details><summary>Le solde affiché est-il le solde réel ?</summary><p>Non. C'est une estimation locale. Le solde réel se consulte dans Claude Console.</p></details>
-        <details><summary>Est-ce identique à Claude Code ?</summary><p>L'outil utilise le Claude Agent SDK et ses outils de code. L'interface ne reproduit pas toutes les commandes, tous les raccourcis ni toutes les intégrations de Claude Code.</p></details>
+        <div class="kicker">08 · Quick answers</div><h2>Frequently asked questions</h2>
+        <details><summary>Do I need auth login when installing with pipx?</summary><p>Yes, if you have not configured a key. The installation method does not change authentication. If <code>ANTHROPIC_API_KEY</code> is set, it is used automatically.</p></details>
+        <details><summary>Can I sign in directly to claude.ai?</summary><p>That sign-in does not use the included API credits. To use them, create a key in the Claude Console organization linked to your subscription.</p></details>
+        <details><summary>Is the displayed balance my actual balance?</summary><p>No. It is a local estimate. Check your actual balance in Claude Console.</p></details>
+        <details><summary>Is this identical to Claude Code?</summary><p>This tool uses the Claude Agent SDK and its coding tools. The interface does not reproduce every Claude Code command, shortcut, or integration.</p></details>
       </section>
-      <footer>Claude Credits CLI · Projet indépendant · <a href="https://github.com/aglingael/claude-credits-cli">Code source ↗</a></footer>
+      <footer>Claude Credits CLI · Independent project · <a href="https://github.com/aglingael/claude-credits-cli">Source code ↗</a></footer>
     </main>
   </div>
 </body>

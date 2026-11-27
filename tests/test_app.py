@@ -33,35 +33,35 @@ class TranscriptTests(unittest.TestCase):
             path = Path(root) / "project" / f"{session_id}.jsonl"
             path.parent.mkdir()
             rows = [
-                {"type": "user", "message": {"content": "Bonjour"}},
+                {"type": "user", "message": {"content": "Hello"}},
                 {"type": "assistant", "message": {"id": "m1", "content": [
                     {"type": "tool_use", "name": "Read"}]}},
                 {"type": "assistant", "message": {"id": "m1", "content": [
-                    {"type": "text", "text": "**Salut**"}]}},
+                    {"type": "text", "text": "**Hi**"}]}},
                 {"type": "assistant", "message": {"id": "m1", "content": [
-                    {"type": "text", "text": "**Salut**"}]}},
+                    {"type": "text", "text": "**Hi**"}]}},
                 {"type": "cost-state", "totalCostUSD": 0.45},
             ]
             path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
             with patch.object(core, "PROJECTS", Path(root)):
                 self.assertEqual(history(session_id),
-                                 [("user", "Bonjour"), ("assistant", "**Salut**")])
+                                 [("user", "Hello"), ("assistant", "**Hi**")])
                 self.assertEqual(core.session_cost_total(session_id), 0.45)
 
     def test_agent_sdk_events_keep_tool_type_and_cost(self):
-        message = AssistantMessage(content=[TextBlock("Bonjour"), ToolUseBlock(
+        message = AssistantMessage(content=[TextBlock("Hello"), ToolUseBlock(
             id="tool-1", name="Read", input={"file_path": "a.py"})], model="sonnet")
         event = serialize(message)
         self.assertEqual(event["message"]["content"][1]["type"], "tool_use")
         result = ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1,
                                is_error=False, num_turns=1, session_id="s1",
-                               result="Bonjour", total_cost_usd=0.012)
+                               result="Hello", total_cost_usd=0.012)
         self.assertEqual(serialize(result)["total_cost_usd"], 0.012)
 
     def test_environment_key_takes_priority(self):
         with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test-key"}):
             with patch("claude_api_chat.auth.keyring.get_password") as get_password:
-                self.assertEqual(auth.source(), ("test-key", "variable d'environnement"))
+                self.assertEqual(auth.source(), ("test-key", "environment variable"))
                 get_password.assert_not_called()
 
     def test_web_guided_key_setup_still_requires_api_key(self):
@@ -75,12 +75,13 @@ class TranscriptTests(unittest.TestCase):
         with patch("sys.stdout", new_callable=io.StringIO) as output:
             self.assertEqual(auth.command(["--help"]), 0)
         self.assertIn("auth [login|status|logout]", output.getvalue())
+        self.assertIn("Save an API key", output.getvalue())
 
     def test_question_answer_numbers_and_free_text(self):
-        options = [{"label": "Court"}, {"label": "Détaillé"}]
-        self.assertEqual(core.parse_question_answer("2", options), "Détaillé")
-        self.assertEqual(core.parse_question_answer("1, 2", options), ["Court", "Détaillé"])
-        self.assertEqual(core.parse_question_answer("autre réponse", options), "autre réponse")
+        options = [{"label": "Short"}, {"label": "Detailed"}]
+        self.assertEqual(core.parse_question_answer("2", options), "Detailed")
+        self.assertEqual(core.parse_question_answer("1, 2", options), ["Short", "Detailed"])
+        self.assertEqual(core.parse_question_answer("another answer", options), "another answer")
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
@@ -89,18 +90,19 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=(90, 28)) as pilot:
             await pilot.pause()
             composer = app.query_one("#composer")
-            composer.insert("ligne 1")
+            self.assertIn("Type here", composer.placeholder)
+            composer.insert("line 1")
             await pilot.press("shift+enter")
-            composer.insert("ligne 2")
-            self.assertEqual(composer.text, "ligne 1\nligne 2")
+            composer.insert("line 2")
+            self.assertEqual(composer.text, "line 1\nline 2")
             composer.clear()
             composer.insert("/help")
             await pilot.press("enter")
             await pilot.pause()
             self.assertEqual(composer.text, "")
             with patch("claude_api_chat.tui.shutil.which", return_value=None):
-                app.copy_selected("texte sélectionné")
-            self.assertEqual(app.clipboard, "texte sélectionné")
+                app.copy_selected("selected text")
+            self.assertEqual(app.clipboard, "selected text")
             app.action_quit()
 
     async def test_prompt_history_keeps_draft(self):
@@ -111,13 +113,13 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             composer.insert("/help")
             await pilot.press("enter")
             await pilot.pause()
-            composer.insert("brouillon")
+            composer.insert("draft")
             await pilot.press("up")
             await pilot.pause()
             self.assertEqual(composer.text, "/help")
             await pilot.press("down")
             await pilot.pause()
-            self.assertEqual(composer.text, "brouillon")
+            self.assertEqual(composer.text, "draft")
             app.action_quit()
 
     async def test_worker_permission_roundtrip_without_api(self):
@@ -184,9 +186,9 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             app.state.process = process
             app.receive_event(process, {"type": "permission_request", "request_id": 8,
                 "tool": "AskUserQuestion", "input": {"questions": [{
-                    "question": "Quel format ?", "options": [
-                        {"label": "Court", "description": "Bref"},
-                        {"label": "Détaillé", "description": "Complet"}]}]}})
+                    "question": "Which format?", "options": [
+                        {"label": "Short", "description": "Brief"},
+                        {"label": "Detailed", "description": "Complete"}]}]}})
             await pilot.pause()
             try:
                 app.screen.query_one("#answer").value = "2"
@@ -194,7 +196,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 response = json.loads(process.stdin.getvalue())
                 self.assertTrue(response["allow"])
-                self.assertEqual(response["answers"], {"Quel format ?": "Détaillé"})
+                self.assertEqual(response["answers"], {"Which format?": "Detailed"})
             finally:
                 app.state.process = None
             app.action_quit()
@@ -206,9 +208,9 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
 for number, line in enumerate(sys.stdin, 1):
     print(json.dumps({"type": "system", "session_id": "11111111-1111-1111-1111-111111111111"}), flush=True)
     print(json.dumps({"type": "stream_event", "event": {"delta": {
-        "type": "text_delta", "text": f"**Réponse {number}**"}}}), flush=True)
+        "type": "text_delta", "text": f"**Response {number}**"}}}), flush=True)
     print(json.dumps({"type": "result", "session_id": "11111111-1111-1111-1111-111111111111",
-        "result": f"Réponse {number}", "total_cost_usd": number * 0.0125}), flush=True)
+        "result": f"Response {number}", "total_cost_usd": number * 0.0125}), flush=True)
 ''', encoding="utf-8")
             app = ClaudeChatApp(args(cwd=root, starting_balance_usd=5.0))
             with patch.object(core, "worker_command", return_value=[sys.executable, str(worker)]):
@@ -230,14 +232,14 @@ for number, line in enumerate(sys.stdin, 1):
         app = ClaudeChatApp(args())
         async with app.run_test(size=(90, 28)) as pilot:
             await pilot.pause()
-            message = app.add_message("assistant", "Selection facile")
+            message = app.add_message("assistant", "Easy selection")
             await pilot.pause()
             with patch("claude_api_chat.tui.shutil.which", return_value=None):
                 await pilot.mouse_down(message, offset=(2, 0))
                 await pilot._post_mouse_events([events.MouseMove], message, offset=(10, 0))
                 await pilot.mouse_up(message, offset=(10, 0))
                 await pilot.pause()
-            self.assertEqual(app.clipboard, "Selection")
+            self.assertEqual(app.clipboard, "Easy sele")
             app.action_quit()
 
 

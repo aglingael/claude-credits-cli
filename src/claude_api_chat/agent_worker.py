@@ -1,4 +1,4 @@
-"""Pont JSON entre l'interface terminal et le Claude Agent SDK officiel."""
+"""JSON bridge between the terminal interface and Claude Agent SDK."""
 
 from __future__ import annotations
 
@@ -68,8 +68,8 @@ async def run(args) -> None:
                 if answer.get("allow"):
                     updated = {**tool_input, "answers": answer.get("answers", {})} if name == "AskUserQuestion" else tool_input
                     return PermissionResultAllow(updated_input=updated)
-                return PermissionResultDeny(message="Refusé par l'utilisateur")
-        return PermissionResultDeny(message="Interface fermée")
+                return PermissionResultDeny(message="Denied by the user")
+        return PermissionResultDeny(message="Interface closed")
 
     options = ClaudeAgentOptions(
         tools={"type": "preset", "preset": "claude_code"},
@@ -90,7 +90,7 @@ async def run(args) -> None:
                 request = json.loads(line)
                 prompt = request["message"]["content"]
             except (ValueError, KeyError, TypeError):
-                emit({"type": "result", "result": "Message invalide.", "is_error": True})
+                emit({"type": "result", "result": "Invalid message.", "is_error": True})
                 continue
             await client.query(prompt)
             async for message in client.receive_response():
@@ -115,7 +115,7 @@ def main() -> int:
         message = str(error)
         key = os.environ.get("ANTHROPIC_API_KEY")
         if key:
-            message = message.replace(key, "[clé masquée]")
+            message = message.replace(key, "[redacted key]")
         emit({"type": "result", "result": message, "is_error": True})
         return 1
 
