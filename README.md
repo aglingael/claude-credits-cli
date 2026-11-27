@@ -3,15 +3,15 @@
 **Un agent de code dans le terminal pour utiliser les crédits API inclus avec Claude Max, Ultra et Team.**
 
 Claude Credits CLI peut parcourir un projet, lire et modifier des fichiers, lancer
-des commandes et discuter avec toi dans une interface plein écran. Il utilise le
-**Claude Agent SDK** avec une clé API de ton organisation Claude Console.
+des commandes et échanger avec l'utilisateur dans une interface plein écran. Il utilise le
+**Claude Agent SDK** avec une clé API d'une organisation Claude Console.
 Projet indépendant d'Anthropic. Compatible avec macOS, Linux et Windows dans un
 terminal prenant en charge Textual.
 
 Les crédits sont inclus dans les forfaits éligibles : il faut les activer dans
 les paramètres de facturation Claude et créer une clé API dans l'organisation
 Console liée. L'outil fonctionne aussi avec des crédits API achetés.
-Il reprend les outils de l'Agent SDK, mais son interface ne reproduit pas encore
+Il reprend les outils de l'Agent SDK, mais son interface ne reproduit pas
 toutes les commandes, tous les raccourcis et toutes les intégrations de Claude Code.
 
 La connexion directe à claude.ai n'est pas proposée : elle utilise les limites
@@ -26,7 +26,7 @@ Claude Max/Ultra/Team, il faut d'abord les activer et créer une clé API dans l
 [Claude Console](https://platform.claude.com/settings/keys). Ces crédits
 couvrent l'Agent SDK, mais pas les sessions du CLI Claude Code.
 
-Depuis GitHub, sans publication sur PyPI (après mise en ligne du dépôt) :
+### Avec `uv`
 
 ```bash
 uv tool install git+https://github.com/aglingael/claude-credits-cli.git
@@ -38,7 +38,7 @@ claude-credits
 dans le répertoire de commandes utilisateur. Si la commande est introuvable,
 exécuter `uv tool update-shell` puis rouvrir le terminal.
 
-Avec `pipx`, l'équivalent est :
+### Avec `pipx`
 
 ```bash
 pipx install git+https://github.com/aglingael/claude-credits-cli.git
@@ -51,13 +51,10 @@ Pour tester sans installation permanente :
 uvx --from git+https://github.com/aglingael/claude-credits-cli.git claude-credits
 ```
 
-Depuis un clone local : `uv tool install .` ou `pipx install .`.
-L'ancienne commande `claude-chat` reste disponible comme alias.
-
 `claude-credits auth login` propose de saisir une clé existante ou d'ouvrir
 Claude Console pour en créer une. Dans les deux cas, la clé est ensuite demandée
-avec saisie masquée et enregistrée
-dans le coffre du système (Trousseau macOS, Credential Locker Windows, ou
+avec saisie masquée et enregistrée dans le coffre du système (Trousseau macOS,
+Credential Locker Windows, ou
 Secret Service si disponible sous Linux). La clé n'est pas inscrite dans un
 fichier de configuration en clair. `claude-credits auth status` vérifie sa
 présence, et `claude-credits auth logout` la supprime. On peut aussi utiliser la
@@ -102,8 +99,10 @@ Le solde réel des crédits est affiché dans la facturation Claude Console.
 
 ## Développement
 
+Depuis un clone local :
+
 ```bash
 uv venv
 uv pip install -e .
-python -m unittest discover -s tests
+.venv/bin/python -m unittest discover -s tests
 ```
