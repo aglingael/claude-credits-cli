@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chat terminal interactif utilisant le Claude Agent SDK et les crédits API.
+"""Agent de code terminal utilisant le Claude Agent SDK et les crédits API.
 
 La clé API vient de l'environnement ou du coffre sécurisé du système.
 """
@@ -652,7 +652,7 @@ def parse_question_answer(response: str, options: list[dict]) -> str | list[str]
 def chat(args):
     from .auth import ensure_interactive
     if not ensure_interactive():
-        raise RuntimeError("Clé API absente. Lance `claude-chat auth login` ou définis ANTHROPIC_API_KEY.")
+        raise RuntimeError("Clé API absente. Lance `claude-credits auth login` ou définis ANTHROPIC_API_KEY.")
 
     state = ChatState(
         cwd=Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd(),
@@ -669,7 +669,7 @@ def chat(args):
         if selected:
             set_session(state, selected)
 
-    print(colored("Claude API", "1;35") + colored(f"  |  dossier : {state.cwd}  |  mode : {state.permission_mode}", "2"))
+    print(colored("Claude Credits CLI", "1;35") + colored(f"  |  dossier : {state.cwd}  |  mode : {state.permission_mode}", "2"))
     print(colored("Tape /help pour les commandes ; flèche haut pour rappeler un message.", "2"))
     if state.max_budget_usd is not None:
         print(colored(f"Plafond par processus : USD {state.max_budget_usd:.2f}", "2"))
@@ -840,7 +840,7 @@ def main():
                    else ["--sessions", *rest])]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--classic", action="store_true", help="utiliser l'affichage classique sans interface plein écran")
-    parser.add_argument("--resume", metavar="ID", help="reprendre une session Claude Code locale")
+    parser.add_argument("--resume", metavar="ID", help="reprendre une session Agent SDK locale")
     parser.add_argument("--sessions", action="store_true", help="choisir une session locale au démarrage")
     parser.add_argument("--find", metavar="TEXTE", help="chercher une session dans l'historique local")
     parser.add_argument("--cwd", metavar="DOSSIER", help="dossier de travail (sinon celui de la session ou le dossier courant)")
@@ -848,7 +848,7 @@ def main():
     parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--permission-mode", choices=("manual", "acceptEdits", "auto", "dontAsk", "plan"),
                         help="mode de permission de l'Agent SDK (manual avec confirmation par défaut)")
-    parser.add_argument("--max-budget-usd", type=float, metavar="USD", help="plafond de coût API fixé par Claude Code")
+    parser.add_argument("--max-budget-usd", type=float, metavar="USD", help="plafond de coût API pour ce processus Agent SDK")
     parser.add_argument("--starting-balance-usd", type=float, metavar="USD",
                         help="montant de départ pour estimer le solde restant dans cet outil")
     args = parser.parse_args()

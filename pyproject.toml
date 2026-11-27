@@ -3,15 +3,16 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "claude-api-chat"
+name = "claude-credits-cli"
 version = "0.1.0"
-description = "Interface terminal interactive pour le Claude Agent SDK et les crédits API"
+description = "Agent de code terminal pour utiliser les crédits API Claude inclus avec Max, Ultra et Team"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["textual>=8.2,<9", "claude-agent-sdk>=0.2.140,<1", "keyring>=25,<27"]
 license = "MIT"
 
 [project.scripts]
+claude-credits = "claude_api_chat.core:main"
 claude-chat = "claude_api_chat.core:main"
 
 [tool.hatch.build.targets.wheel]

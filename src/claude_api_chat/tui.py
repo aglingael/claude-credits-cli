@@ -238,7 +238,7 @@ class QuestionScreen(ModalScreen[str | None]):
 
 
 class ClaudeChatApp(App):
-    TITLE = "Claude API"
+    TITLE = "Claude Credits CLI"
     CSS = """
     Screen { layout: vertical; background: $background; }
     Header { background: $primary-background; }
@@ -708,7 +708,7 @@ class ClaudeChatApp(App):
 def run(args) -> int:
     from .auth import ensure_interactive
     if not ensure_interactive():
-        raise RuntimeError("Clé API absente. Lance `claude-chat auth login` ou définis ANTHROPIC_API_KEY.")
+        raise RuntimeError("Clé API absente. Lance `claude-credits auth login` ou définis ANTHROPIC_API_KEY.")
     app = ClaudeChatApp(args)
     if not app.state.cwd.is_dir():
         raise RuntimeError(f"Dossier introuvable : {app.state.cwd}")

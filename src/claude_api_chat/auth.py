@@ -10,7 +10,8 @@ import keyring
 from keyring.errors import KeyringError, PasswordDeleteError
 
 
-SERVICE = "claude-api-chat"
+SERVICE = "claude-credits-cli"
+LEGACY_SERVICE = "claude-api-chat"
 ACCOUNT = "anthropic-api-key"
 
 
@@ -18,11 +19,14 @@ def source() -> tuple[str | None, str | None]:
     value = os.environ.get("ANTHROPIC_API_KEY")
     if value:
         return value, "variable d'environnement"
-    try:
-        value = keyring.get_password(SERVICE, ACCOUNT)
-    except KeyringError:
-        value = None
-    return (value, "coffre du système") if value else (None, None)
+    for service in (SERVICE, LEGACY_SERVICE):
+        try:
+            value = keyring.get_password(service, ACCOUNT)
+        except KeyringError:
+            value = None
+        if value:
+            return value, "coffre du système"
+    return None, None
 
 
 def activate() -> bool:
@@ -57,7 +61,7 @@ def command(arguments: list[str]) -> int:
     if action == "status":
         _, origin = source()
         print(f"Clé API disponible ({origin})." if origin else
-              "Aucune clé API. Lance `claude-chat auth login` ou définis ANTHROPIC_API_KEY.")
+              "Aucune clé API. Lance `claude-credits auth login` ou définis ANTHROPIC_API_KEY.")
         return 0
     if action == "login":
         value = getpass.getpass("Clé API Anthropic (saisie masquée) : ").strip()
@@ -72,17 +76,20 @@ def command(arguments: list[str]) -> int:
         print("Clé enregistrée dans le coffre du système.")
         return 0
     if action == "logout":
-        try:
-            keyring.delete_password(SERVICE, ACCOUNT)
-        except PasswordDeleteError:
-            print("Aucune clé enregistrée dans le coffre du système.")
-            return 0
-        except KeyringError as error:
-            print(f"Coffre système indisponible : {error}", file=sys.stderr)
-            return 1
-        print("Clé supprimée du coffre du système.")
+        deleted = False
+        for service in (SERVICE, LEGACY_SERVICE):
+            try:
+                keyring.delete_password(service, ACCOUNT)
+                deleted = True
+            except PasswordDeleteError:
+                pass
+            except KeyringError as error:
+                print(f"Coffre système indisponible : {error}", file=sys.stderr)
+                return 1
+        print("Clé supprimée du coffre du système." if deleted else
+              "Aucune clé enregistrée dans le coffre du système.")
         if os.environ.get("ANTHROPIC_API_KEY"):
             print("ANTHROPIC_API_KEY reste défini dans cet environnement.")
         return 0
-    print("Usage : claude-chat auth [login|status|logout]", file=sys.stderr)
+    print("Usage : claude-credits auth [login|status|logout]", file=sys.stderr)
     return 2
