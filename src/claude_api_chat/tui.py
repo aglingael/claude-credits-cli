@@ -20,7 +20,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Link, Markdown, OptionList, Static, TextArea
+from textual.widgets import Button, DataTable, Header, Input, Label, Link, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 from rich.text import Text
 
@@ -535,27 +535,27 @@ class ClaudeChatApp(App):
     #status-row { height: 1; padding: 0 1; background: $surface; }
     #status { width: 1fr; height: 1; color: $text-muted; overflow: hidden; }
     #billing-status { width: auto; height: 1; }
-    #conversation { height: 1fr; scrollbar-size: 1 1; padding: 1 2; }
+    #conversation { height: 1fr; scrollbar-size: 1 1; padding: 1 2; align: center top; }
     #slash-menu { display: none; height: 10; max-height: 40%; margin: 0 2;
                   border: round $accent; background: $surface; }
     #slash-menu.visible { display: block; }
     #slash-menu > .option-list--option-highlighted { background: $accent; color: $text; text-style: bold; }
-    .speaker { width: 100%; height: 1; margin-top: 1; text-style: bold; }
-    .user-label { color: cyan; }
-    .assistant-label { color: $success; }
-    .message { width: 100%; height: auto; padding: 0 1; }
-    .user-message { border-left: thick cyan; background: $surface; }
-    .assistant-message { border-left: thick $success; }
-    .tool { color: $secondary; padding-left: 2; height: auto; }
-    .cost { color: $warning; padding-left: 2; height: auto; }
-    .billing-note { height: auto; padding-left: 2; }
+    .speaker { width: 100%; max-width: 132; height: 1; margin-top: 1; text-style: bold; }
+    .user-label { color: #73c5d8; }
+    .assistant-label { color: #db997c; }
+    .message { width: 100%; max-width: 132; height: auto; padding: 0 1; }
+    .user-message { background: #263039; margin-bottom: 1; }
+    .assistant-message { background: transparent; }
+    .tool { width: 100%; max-width: 132; color: #9b9b9a; padding-left: 1; height: auto; }
+    .cost { width: 100%; max-width: 132; color: #d4a66a; padding-left: 1; height: auto; }
+    .billing-note { width: 100%; max-width: 132; height: auto; padding-left: 1; }
     .billing-note Static { width: auto; height: auto; }
     .billing-note Link { width: auto; height: auto; }
-    #composer-row { height: 7; border: round $primary; background: $surface; }
-    #composer-row:focus-within { border: round $accent; }
-    #composer { width: 1fr; height: 100%; border: none; background: $surface; }
-    #send { width: 12; height: 3; margin: 1; }
-    #commands { width: 18; height: 3; margin: 1 0; }
+    #composer-row { height: 5; border: round #6c4b3f; background: #242320; align: left middle; }
+    #composer-row:focus-within { border: round #d97757; }
+    #composer { width: 1fr; height: 100%; border: none; background: #242320; }
+    #send { width: 12; height: 3; margin: 0 1; }
+    #commands { width: 18; height: 3; margin: 0; }
     #hint { height: 1; padding: 0 1; color: $text-muted; }
     """
     BINDINGS = [
@@ -638,12 +638,11 @@ class ClaudeChatApp(App):
         yield VerticalScroll(id="conversation")
         yield OptionList(id="slash-menu")
         with Horizontal(id="composer-row"):
-            yield Composer(placeholder="Type here · Enter to send · Shift+Enter for a new line",
+            yield Composer(placeholder="Message Claude · Enter send · Shift+Enter newline",
                            id="composer", soft_wrap=True)
             yield Button("Menu · /menu", id="commands")
             yield Button("Send", id="send", variant="primary")
         yield Static(self.DEFAULT_HINT, id="hint")
-        yield Footer()
 
     def on_mount(self) -> None:
         self.update_status()
@@ -663,12 +662,27 @@ class ClaudeChatApp(App):
     def update_status(self) -> None:
         session = (self.state.session_id or "new")[:8]
         model = self.state.model or "default"
+        cwd = self.state.cwd
+        normalized = str(cwd).replace("\\", "/")
+        if "/.claude/worktrees/" in normalized:
+            project = normalized.split("/.claude/worktrees/", 1)[0].rsplit("/", 1)[-1]
+            location = f"{project} › {cwd.name}"
+        else:
+            location = cwd.name or str(cwd)
         balance = (f"estimated balance ${self.starting_balance - self.tool_spend:.4f}"
                    if self.starting_balance is not None else "")
+        if self.size.width < 120:
+            status = f"{cwd.name[:28]}  ·  session {session}  ·  ${self.tool_spend:.4f} spent"
+        else:
+            status = (f"{location}  ·  {model}  ·  {self.state.permission_mode}  ·  "
+                      f"session {session}  ·  spent here ${self.tool_spend:.4f}"
+                      + (f"  ·  {balance}" if balance else ""))
         self.query_one("#status", Static).update(
-            f"{self.state.cwd}  ·  {model}  ·  {self.state.permission_mode}  ·  "
-            f"session {session}  ·  spent here ${self.tool_spend:.4f}"
-            + (f"  ·  {balance}" if balance else ""))
+            status)
+
+    def on_resize(self, event: events.Resize) -> None:
+        if self.is_mounted:
+            self.update_status()
 
     def add_note(self, value: str, style: str = "tool") -> None:
         self.query_one("#conversation", VerticalScroll).mount(Static(value, classes=style))

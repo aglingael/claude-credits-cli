@@ -1,8 +1,7 @@
 # Claude Credits CLI
 
 **A terminal coding agent for the API credits included with eligible Claude Max, Ultra, and Team plans.**
-
-[Documentation](https://aglingael.github.io/claude-credits-cli/) · [Source code](https://github.com/aglingael/claude-credits-cli)
+ocumentation](https://aglingael.github.io/claude-credits-cli/) · [Source code](https://github.com/aglingael/claude-credits-cli)
 
 Claude Credits CLI uses the Claude Agent SDK to inspect projects, edit files, run commands, and chat in a full-screen terminal interface. It works on macOS, Linux, and Windows in a terminal supported by Textual. This is an independent project and is not affiliated with Anthropic.
 
@@ -50,7 +49,7 @@ claude-credits resume
 claude-credits resume SESSION_ID
 ```
 
-The full-screen interface renders Markdown, tool calls, and the cost after each response. Scroll with Page Up/Page Down or the mouse. Enter sends a message; Shift+Enter inserts a newline. If the terminal does not distinguish Shift+Enter, use Ctrl+O. You can also send with Ctrl+S or the Send button. The visible **Menu · /menu** button, `/menu`, and Ctrl+K open a searchable popup of actions. It includes session browsing across all projects, the current project, and worktrees; session details, forking, renaming, tagging, costs, settings, API key status, and help. Use Up/Down and Enter to choose an action. Typing `/` still opens the slash command list, including Claude's full command catalog and descriptions loaded at startup. Use Page Up/Page Down to scroll and Enter or Tab to select. Tab reaches buttons and links. Commands not handled locally are passed through to the Agent SDK. Some commands tied to Claude's own terminal may require the Claude CLI. F2 opens the session picker. Ctrl+C interrupts a response or quits when idle; Ctrl+Q always quits.
+The full-screen interface renders Markdown, tool calls, and the cost after each response in a readable centered column. Its compact status line shows the active worktree and spending, while the multiline composer stays available at the bottom. Scroll with Page Up/Page Down or the mouse. Enter sends a message; Shift+Enter inserts a newline. If the terminal does not distinguish Shift+Enter, use Ctrl+O. You can also send with Ctrl+S or the Send button. The visible **Menu · /menu** button, `/menu`, and Ctrl+K open a searchable popup of actions. It includes session browsing across all projects, the current project, and worktrees; session details, forking, renaming, tagging, costs, settings, API key status, and help. Use Up/Down and Enter to choose an action. Typing `/` still opens the slash command list, including Claude's full command catalog and descriptions loaded at startup. Use Page Up/Page Down to scroll and Enter or Tab to select. Tab reaches buttons and links. Commands not handled locally are passed through to the Agent SDK. Some commands tied to Claude's own terminal may require the Claude CLI. F2 opens the session picker. Ctrl+C interrupts a response or quits when idle; Ctrl+Q always quits.
 
 The session picker shows compact one-line rows with a separate detail preview. Its scope buttons switch between all projects, the current project, and worktrees. Search matches full paths and session IDs even when rows shorten them. The default `manual` mode prompts for actions that need permission. Other modes are available through `/mode acceptEdits`, `/mode auto`, `/mode dontAsk`, and `/mode plan`. Use `--classic` for output in the current terminal instead of the full-screen interface.
 

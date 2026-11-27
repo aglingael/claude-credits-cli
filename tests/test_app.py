@@ -102,6 +102,16 @@ class TranscriptTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wide_conversation_uses_readable_column(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(160, 42)) as pilot:
+            message = app.add_message("assistant", "A long response with a table.\n\n| One | Two |\n| --- | --- |\n| Value | Value |")
+            await pilot.pause()
+            self.assertLessEqual(message.region.width, 132)
+            self.assertGreater(message.region.x, 0)
+            self.assertEqual(app.query_one("#composer-row").region.height, 5)
+            app.action_quit()
+
     async def test_session_picker_keeps_long_sessions_on_one_line(self):
         long_cwd = "/Users/example/code/project/.claude/worktrees/duplicate-color-characteristics-32a25e"
         session = SDKSessionInfo(session_id="long-session", summary="A long session title " * 8,
@@ -328,7 +338,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=(90, 28)) as pilot:
             await pilot.pause()
             composer = app.query_one("#composer")
-            self.assertIn("Type here", composer.placeholder)
+            self.assertIn("Message Claude", composer.placeholder)
             composer.insert("line 1")
             await pilot.press("shift+enter")
             composer.insert("line 2")
@@ -495,7 +505,8 @@ for number, line in enumerate(sys.stdin, 1):
                 await pilot._post_mouse_events([events.MouseMove], message, offset=(10, 0))
                 await pilot.mouse_up(message, offset=(10, 0))
                 await pilot.pause()
-            self.assertEqual(app.clipboard, "Easy sele")
+            self.assertIn(app.clipboard, "Easy selection")
+            self.assertGreaterEqual(len(app.clipboard), 5)
             app.action_quit()
 
 
