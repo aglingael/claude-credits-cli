@@ -14,14 +14,14 @@ from claude_api_chat import core
 from claude_api_chat import auth
 from claude_api_chat import agent_worker
 from claude_api_chat.agent_worker import serialize
-from claude_api_chat.tui import ClaudeChatApp, history
+from claude_api_chat.tui import ApprovalScreen, ClaudeChatApp, history
 from claude_agent_sdk.types import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
 
 
 def args(**overrides):
     values = dict(cwd=None, model=None, effort=None, permission_mode=None,
                   max_budget_usd=None, resume=None, sessions=False,
-                  starting_balance_usd=None)
+                  starting_balance_usd=None, preload_commands=False)
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -101,17 +101,74 @@ class TranscriptTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_session_picker_and_approval_work_with_keyboard(self):
+        app = ClaudeChatApp(args())
+        sessions = [SimpleNamespace(cwd="/tmp/example", last_modified=0, git_branch="",
+                                    summary=f"Session {index}", session_id=f"session-{index}")
+                    for index in range(3)]
+        with patch("claude_api_chat.tui.list_sessions", return_value=sessions):
+            async with app.run_test(size=(90, 28)) as pilot:
+                app.action_sessions()
+                await pilot.pause()
+                await pilot.press("down", "enter")
+                await pilot.pause()
+                self.assertEqual(app.state.session_id, "session-1")
+                decisions = []
+                app.push_screen(ApprovalScreen("Bash", {"command": "pwd"}), decisions.append)
+                await pilot.pause()
+                self.assertEqual(app.screen.focused.id, "deny")
+                await pilot.press("left", "enter")
+                await pilot.pause()
+                self.assertEqual(decisions, [True])
+                app.action_quit()
+
+    async def test_command_catalog_is_keyboard_accessible_before_first_prompt(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(90, 28)) as pilot:
+            await pilot.pause()
+            process = object()
+            app.state.process = process
+            commands = [{"name": f"project-command-{index:03}",
+                         "description": f"Description for command {index}"}
+                        for index in range(160)]
+            app.receive_event(process, {"type": "command_catalog", "commands": commands})
+            app.state.process = None
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            self.assertTrue(app.slash_visible)
+            self.assertEqual(len(app.slash_matches), len(app.COMMAND_HELP) +
+                             len(app.CLAUDE_HELP) - len(set(app.COMMAND_HELP) & set(app.CLAUDE_HELP)) + 160)
+            self.assertIn("Description for command 159", app.sdk_descriptions["/project-command-159"])
+            app.query_one("#composer").load_text("/project")
+            await pilot.pause()
+            self.assertEqual(len(app.slash_matches), 160)
+            await pilot.press("up", "enter")
+            await pilot.pause()
+            self.assertEqual(app.query_one("#composer").text, "/project-command-159 ")
+            self.assertFalse(app.slash_visible)
+            self.assertTrue(app.command("/menu"))
+            self.assertTrue(app.slash_visible)
+            self.assertEqual(app.query_one("#composer").text, "/")
+            app.hide_slash()
+            app.query_one("#composer").clear()
+            await pilot.press("tab")
+            self.assertEqual(app.focused.id, "commands")
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertTrue(app.slash_visible)
+            app.action_quit()
+
     async def test_send_button_and_ctrl_c_quit(self):
         app = ClaudeChatApp(args())
         async with app.run_test(size=(90, 28)) as pilot:
             await pilot.pause()
             composer = app.query_one("#composer")
-            composer.insert("/help")
+            composer.insert("/cost")
             await pilot.pause()
             self.assertTrue(await pilot.click("#send"))
             await pilot.pause()
             self.assertEqual(composer.text, "")
-            self.assertEqual(app.prompt_history, ["/help"])
+            self.assertEqual(app.prompt_history, ["/cost"])
             await pilot.press("ctrl+c")
             await pilot.pause()
             self.assertFalse(app.is_running)
@@ -135,7 +192,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             menu = app.query_one("#slash-menu")
             self.assertTrue(await pilot.click(menu, offset=(5, 1)))
             await pilot.pause()
-            self.assertEqual(composer.text, "/copy ")
+            self.assertEqual(composer.text, "/compact ")
             self.assertFalse(app.slash_visible)
 
             class InitializedProcess:
@@ -175,7 +232,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             composer.insert("line 2")
             self.assertEqual(composer.text, "line 1\nline 2")
             composer.clear()
-            composer.insert("/help")
+            composer.insert("/cost")
             await pilot.press("enter")
             await pilot.press("enter")
             await pilot.pause()
@@ -201,14 +258,14 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=(90, 28)) as pilot:
             await pilot.pause()
             composer = app.query_one("#composer")
-            composer.insert("/help")
+            composer.insert("/cost")
             await pilot.press("enter")
             await pilot.press("enter")
             await pilot.pause()
             composer.insert("draft")
             await pilot.press("up")
             await pilot.pause()
-            self.assertEqual(composer.text, "/help")
+            self.assertEqual(composer.text, "/cost")
             await pilot.press("down")
             await pilot.pause()
             self.assertEqual(composer.text, "draft")
@@ -228,6 +285,9 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
 
             async def __aexit__(self, *_):
                 pass
+
+            async def get_server_info(self):
+                return {"commands": [{"name": "project-test", "description": "A project command"}]}
 
             async def query(self, prompt):
                 self.prompt = prompt
@@ -249,8 +309,10 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clients[0].prompt, "hello")
         self.assertEqual(clients[0].options.permission_mode, "default")
         self.assertEqual(clients[0].asserted_decision, "allow")
-        self.assertEqual(events[0]["type"], "permission_request")
-        self.assertEqual(events[1]["total_cost_usd"], 0.01)
+        self.assertEqual(events[0]["type"], "command_catalog")
+        self.assertEqual(events[0]["commands"][0]["description"], "A project command")
+        self.assertEqual(events[1]["type"], "permission_request")
+        self.assertEqual(events[2]["total_cost_usd"], 0.01)
 
     async def test_permission_dialog_sends_choice(self):
         app = ClaudeChatApp(args())

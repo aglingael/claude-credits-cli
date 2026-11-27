@@ -168,7 +168,17 @@ class SessionPicker(ModalScreen[str | None]):
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if self.sessions:
-            self.dismiss(self.sessions[0].session_id)
+            highlighted = self.query_one("#session-list", OptionList).highlighted
+            self.dismiss(self.sessions[highlighted if highlighted is not None else 0].session_id)
+
+    def on_key(self, event: events.Key) -> None:
+        if self.focused and self.focused.id == "filter" and event.key in ("up", "down"):
+            options = self.query_one("#session-list", OptionList)
+            if options.option_count:
+                current = options.highlighted if options.highlighted is not None else 0
+                options.highlighted = max(0, min(options.option_count - 1,
+                                                  current + (-1 if event.key == "up" else 1)))
+            event.stop()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(self.sessions[event.option_index].session_id)
@@ -201,6 +211,15 @@ class ApprovalScreen(ModalScreen[bool]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(event.button.id == "allow")
+
+    def on_mount(self) -> None:
+        self.query_one("#deny", Button).focus()
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("left", "right"):
+            target = "#allow" if event.key == "left" else "#deny"
+            self.query_one(target, Button).focus()
+            event.stop()
 
     def key_escape(self) -> None:
         self.dismiss(False)
@@ -278,12 +297,14 @@ class ClaudeChatApp(App):
     #composer-row:focus-within { border: round $accent; }
     #composer { width: 1fr; height: 100%; border: none; background: $surface; }
     #send { width: 12; height: 3; margin: 1; }
+    #commands { width: 18; height: 3; margin: 1 0; }
     #hint { height: 1; padding: 0 1; color: $text-muted; }
     """
     BINDINGS = [
         Binding("ctrl+s", "send", "Send", show=False, priority=True),
         Binding("ctrl+c", "cancel", "Interrupt", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
+        Binding("ctrl+k", "command_menu", "Commands", priority=True),
         Binding("f2", "sessions", "Sessions"),
         Binding("pageup", "older", "Scroll up"),
         Binding("pagedown", "newer", "Scroll down"),
@@ -298,6 +319,7 @@ class ClaudeChatApp(App):
             max_budget_usd=args.max_budget_usd,
         )
         self.initial_session = args.resume
+        self.preload_commands = getattr(args, "preload_commands", True)
         self.pick_at_start = args.sessions
         self.starting_balance = args.starting_balance_usd
         self.tool_spend = 0.0
@@ -320,7 +342,9 @@ class ClaudeChatApp(App):
         self.slash_dismissed_text = ""
         self.slash_matches: list[str] = []
         self.sdk_commands: set[str] = set()
+        self.sdk_descriptions: dict[str, str] = {}
         self.terminal_commands: set[str] = set()
+        self.command_catalog_ready = False
 
     COMMAND_HELP = {
         "/help": "Show local commands", "/sessions": "Browse sessions across projects and worktrees",
@@ -329,7 +353,7 @@ class ClaudeChatApp(App):
         "/effort": "Set thinking effort", "/mode": "Set permission mode",
         "/cwd": "Change working directory", "/cost": "Show spending in this tool",
         "/balance": "Set a starting balance estimate", "/copy": "Copy the last answer",
-        "/exit": "Quit Claude Credits CLI",
+        "/exit": "Quit Claude Credits CLI", "/menu": "Browse every available command",
     }
     CLAUDE_HELP = {
         "/compact": "Summarize the conversation to free context",
@@ -344,6 +368,7 @@ class ClaudeChatApp(App):
         "/usage": "Show Claude usage",
         "/doctor": "Check Claude installation",
     }
+    DEFAULT_HINT = "/menu or Ctrl+K: all commands · Tab: controls · Enter: select/send · Ctrl+C: quit/interrupt"
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -355,19 +380,23 @@ class ClaudeChatApp(App):
         with Horizontal(id="composer-row"):
             yield Composer(placeholder="Type here · Enter to send · Shift+Enter for a new line",
                            id="composer", soft_wrap=True)
+            yield Button("Commands", id="commands")
             yield Button("Send", id="send", variant="primary")
-        yield Static("Enter send · Shift+Enter newline · / commands · F2 sessions · Ctrl+C quit/interrupt", id="hint")
+        yield Static(self.DEFAULT_HINT, id="hint")
         yield Footer()
 
     def on_mount(self) -> None:
         self.update_status()
         self.query_one("#composer", TextArea).focus()
+        if self.preload_commands and not self.initial_session:
+            self.start_process(self._generation)
         if self.initial_session:
             self.open_session(self.initial_session)
         elif self.pick_at_start:
             self.action_sessions()
         else:
-            self.add_note("Ready to chat. Previous shell commands remain in your terminal.")
+            self.add_note("Ready to chat. Type /menu (or press Ctrl+K) to browse commands."
+                          " Previous shell commands remain in your terminal.")
             if self.starting_balance is None:
                 self.add_billing_note("Use /balance USD for a local estimate")
 
@@ -407,9 +436,15 @@ class ClaudeChatApp(App):
             area.scroll_end(animate=False)
 
     def action_older(self) -> None:
+        if self.slash_visible:
+            self.move_slash(-8)
+            return
         self.query_one("#conversation", VerticalScroll).scroll_page_up()
 
     def action_newer(self) -> None:
+        if self.slash_visible:
+            self.move_slash(8)
+            return
         self.query_one("#conversation", VerticalScroll).scroll_page_down()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -417,6 +452,23 @@ class ClaudeChatApp(App):
             self.screen.clear_selection()
             self.action_send()
             self.query_one("#composer", Composer).focus()
+        elif event.button.id == "commands":
+            self.action_command_menu()
+
+    def action_command_menu(self) -> None:
+        composer = self.query_one("#composer", Composer)
+        composer.load_text("/")
+        self.slash_dismissed = False
+        self.refresh_slash()
+        composer.focus()
+
+    def reload_command_catalog(self) -> None:
+        self.sdk_commands.clear()
+        self.sdk_descriptions.clear()
+        self.terminal_commands.clear()
+        self.command_catalog_ready = False
+        if self.preload_commands:
+            self.start_process(self._generation)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id == "composer":
@@ -431,31 +483,46 @@ class ClaudeChatApp(App):
             if not prompt.startswith("/") or " " in prompt:
                 self.slash_dismissed = False
             return
-        commands = set(self.COMMAND_HELP) | self.sdk_commands
+        commands = set(self.COMMAND_HELP) | set(self.CLAUDE_HELP) | self.sdk_commands
         matches = sorted(command for command in commands if command.startswith(prompt))
         menu = self.query_one("#slash-menu", OptionList)
         menu.clear_options()
         self.slash_matches = matches
         for command in matches:
-            description = self.COMMAND_HELP.get(command) or self.CLAUDE_HELP.get(command) or "Claude command"
+            description = (self.COMMAND_HELP.get(command) or self.sdk_descriptions.get(command)
+                           or self.CLAUDE_HELP.get(command) or "Claude command")
             if command in self.terminal_commands and command not in self.COMMAND_HELP:
                 description = "Claude terminal command · may require Claude CLI"
-            menu.add_option(Option(f"{command:<20} {description}", id=command))
+            menu.add_option(Option(f"{command:<20} {description[:100]}", id=command))
         self.slash_visible = bool(matches)
         menu.set_class(self.slash_visible, "visible")
         if matches:
             menu.highlighted = 0
+            status = (f"{len(matches)} commands · ↑↓ navigate · Page Up/Down scroll · Enter/Tab select"
+                      + (" · loading Claude commands…" if not self.command_catalog_ready else ""))
+            self.query_one("#hint", Static).update(status)
+        else:
+            self.query_one("#hint", Static).update(self.DEFAULT_HINT)
 
     def hide_slash(self) -> None:
         self.slash_visible = False
         self.slash_dismissed = True
         self.slash_dismissed_text = self.query_one("#composer", Composer).text
         self.query_one("#slash-menu", OptionList).remove_class("visible")
+        self.query_one("#hint", Static).update(self.DEFAULT_HINT)
 
     def move_slash(self, offset: int) -> None:
         menu = self.query_one("#slash-menu", OptionList)
         if self.slash_matches:
             menu.highlighted = (menu.highlighted + offset) % len(self.slash_matches)
+
+    def action_slash_next_page(self) -> None:
+        if self.slash_visible:
+            self.move_slash(8)
+
+    def action_slash_previous_page(self) -> None:
+        if self.slash_visible:
+            self.move_slash(-8)
 
     def choose_slash(self, index: int | None = None) -> None:
         menu = self.query_one("#slash-menu", OptionList)
@@ -583,8 +650,23 @@ class ClaudeChatApp(App):
             self.state.session_id = event["session_id"]
             self.update_status()
         kind = event.get("type")
-        if kind == "system":
-            self.sdk_commands = {"/" + command.lstrip("/") for command in event.get("slash_commands", [])}
+        if kind == "command_catalog":
+            self.command_catalog_ready = True
+            for item in event.get("commands", []):
+                if isinstance(item, str):
+                    name, description = item, ""
+                elif isinstance(item, dict):
+                    name, description = item.get("name", ""), item.get("description", "")
+                else:
+                    continue
+                if name:
+                    command = "/" + name.lstrip("/")
+                    self.sdk_commands.add(command)
+                    if description:
+                        self.sdk_descriptions[command] = " ".join(description.split())
+            self.refresh_slash()
+        elif kind == "system":
+            self.sdk_commands.update("/" + command.lstrip("/") for command in event.get("slash_commands", []))
             self.terminal_commands = {"/" + command.lstrip("/") for command in event.get("terminal_slash_commands", [])}
             self.refresh_slash()
         elif kind == "permission_request":
@@ -615,6 +697,10 @@ class ClaudeChatApp(App):
                     name = self._tools.pop(block.get("tool_use_id"), "tool")
                     self.add_note(f"{'✗' if block.get('is_error') else '✓'} {name} completed")
         elif kind == "result":
+            if not self.busy:
+                if event.get("is_error"):
+                    self.add_note(f"Claude initialization failed: {event.get('result', 'unknown error')}", "cost")
+                return
             if not self._streamed or event.get("is_error"):
                 text = event.get("result", "")
                 if text:
@@ -733,9 +819,9 @@ class ClaudeChatApp(App):
     def command(self, prompt: str) -> bool:
         command, _, value = prompt.partition(" ")
         value = value.strip()
-        if command == "/help":
-            self.add_note("/sessions · /resume ID · /new · /model NAME · /effort LEVEL · "
-                          "/mode MODE · /cwd DIRECTORY · /cost · /balance USD · /copy · /exit")
+        if command in ("/menu", "/help"):
+            self.action_command_menu()
+            return True
         elif command == "/sessions":
             self.action_sessions()
         elif command == "/resume":
@@ -773,6 +859,7 @@ class ClaudeChatApp(App):
                 self.state.cwd = path
                 self.state.session_id = None
                 self.initial_session = None
+                self.reload_command_catalog()
             self.add_note(f"{command[1:]}: {value}")
             self.update_status()
         elif command == "/cost":
@@ -821,6 +908,7 @@ class ClaudeChatApp(App):
         info = get_session_info(session_id)
         if info and info.cwd and Path(info.cwd).is_dir():
             self.state.cwd = Path(info.cwd)
+        self.reload_command_catalog()
         area = self.query_one("#conversation", VerticalScroll)
         area.remove_children()
         previous = history(session_id)

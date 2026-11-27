@@ -87,6 +87,8 @@ async def run(args) -> None:
         include_partial_messages=True,
     )
     async with ClaudeSDKClient(options=options) as client:
+        server_info = await client.get_server_info() if hasattr(client, "get_server_info") else None
+        emit({"type": "command_catalog", "commands": (server_info or {}).get("commands", [])})
         while line := await asyncio.to_thread(sys.stdin.readline):
             try:
                 request = json.loads(line)
