@@ -2,6 +2,8 @@
 
 **Un agent de code dans le terminal pour utiliser les crédits API inclus avec Claude Max, Ultra et Team.**
 
+[Documentation complète](https://aglingael.github.io/claude-credits-cli/) · [Code source](https://github.com/aglingael/claude-credits-cli)
+
 Claude Credits CLI peut parcourir un projet, lire et modifier des fichiers, lancer
 des commandes et échanger avec l'utilisateur dans une interface plein écran. Il utilise le
 **Claude Agent SDK** avec une clé API d'une organisation Claude Console.
