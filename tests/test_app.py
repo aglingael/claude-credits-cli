@@ -102,6 +102,25 @@ class TranscriptTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_session_picker_keeps_long_sessions_on_one_line(self):
+        long_cwd = "/Users/example/code/project/.claude/worktrees/duplicate-color-characteristics-32a25e"
+        session = SDKSessionInfo(session_id="long-session", summary="A long session title " * 8,
+                                 last_modified=0, cwd=long_cwd, git_branch="feature/long-name")
+        app = ClaudeChatApp(args())
+        with patch("claude_api_chat.tui.list_sessions", return_value=[session]):
+            async with app.run_test(size=(90, 28)) as pilot:
+                app.show_sessions()
+                await pilot.pause()
+                table = app.screen.query_one("#session-list")
+                self.assertEqual(table.row_count, 1)
+                self.assertLessEqual(table.virtual_size.width, table.size.width)
+                cells = table.get_row("long-session")
+                self.assertNotIn(long_cwd, " ".join(str(cell) for cell in cells))
+                preview = str(app.screen.query_one("#session-preview").render())
+                self.assertIn("project", preview)
+                self.assertIn("32a25e", preview)
+                app.action_quit()
+
     async def test_typing_menu_opens_popup_and_worktree_scope_filters(self):
         with tempfile.TemporaryDirectory() as root:
             project = Path(root) / "project"

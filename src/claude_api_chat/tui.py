@@ -17,11 +17,12 @@ import time
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
-from textual.widgets import Button, Footer, Header, Input, Label, Link, Markdown, OptionList, Static, TextArea
+from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Link, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
+from rich.text import Text
 
 from claude_agent_sdk import (fork_session, get_session_info, list_sessions,
                               rename_session, tag_session)
@@ -117,6 +118,15 @@ def history(session_id: str, limit: int = 500) -> list[tuple[str, str]]:
     return list(messages)
 
 
+def middle_ellipsis(value: str, width: int) -> str:
+    if len(value) <= width:
+        return value
+    if width < 5:
+        return value[:width]
+    left = (width - 1) // 2
+    return value[:left] + "…" + value[-(width - left - 1):]
+
+
 class ActionHub(ModalScreen[str | None]):
     CSS = """
     ActionHub { align: center middle; }
@@ -197,9 +207,27 @@ class ActionHub(ModalScreen[str | None]):
 
 class SessionPicker(ModalScreen[str | None]):
     CSS = """
-    SessionPicker { align: center middle; }
-    #picker { width: 85%; height: 80%; border: round $accent; background: $surface; padding: 1 2; }
-    #session-list { height: 1fr; }
+    SessionPicker { align: center middle; background: #10100fcc; }
+    #picker { width: 90%; max-width: 140; height: 92%; max-height: 43;
+              border: round #d97757; background: #242320; padding: 1 2; }
+    #picker-title { height: 1; color: #f4eee8; text-style: bold; }
+    #picker-subtitle { height: 1; color: #a9a09a; }
+    #scope-row { height: 3; }
+    #scope-row Button { width: auto; min-width: 16; height: 3; margin-right: 1;
+                        border: none; background: #34312e; color: #bcb1a9; }
+    #scope-row Button.active { background: #704b3e; color: #fff4eb; text-style: bold; }
+    #filter { height: 2; margin-top: 1; padding: 0 1;
+              border: none; border-bottom: solid #6b4c40;
+              background: #34312e; color: #f4eee8; }
+    #filter:focus { border-bottom: solid #d97757; background: #3d3834; }
+    #session-list { height: 1fr; background: #242320; scrollbar-size: 1 0; }
+    #session-list > .datatable--header { background: #302d2a; color: #b7aaa1; text-style: bold; }
+    #session-list > .datatable--cursor { background: #704b3e; color: #fff4eb; text-style: bold; }
+    #session-list > .datatable--even-row { background: #292724; }
+    #session-list > .datatable--odd-row { background: #242320; }
+    #session-preview { height: 3; padding: 0 1;
+                       background: #302d2a; color: #d6cbc3; overflow: hidden; }
+    #picker-footer { height: 1; color: #a99e96; }
     """
 
     def __init__(self, scope: str = "all", purpose: str = "resume", query: str = "") -> None:
@@ -209,31 +237,51 @@ class SessionPicker(ModalScreen[str | None]):
         self.initial_query = query
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(id="picker"):
-            yield Label(f"{self.purpose.title()} a session · ↑↓ then Enter · Esc to close")
-            yield Button(id="scope")
-            yield Input(value=self.initial_query, placeholder="Filter by title or directory", id="filter")
-            yield OptionList(id="session-list")
+        with Vertical(id="picker"):
+            yield Label("Find a session", id="picker-title")
+            yield Static(f"{self.purpose.title()} · Search by title, project, branch, worktree, or ID",
+                         id="picker-subtitle")
+            with Horizontal(id="scope-row"):
+                yield Button("All projects", id="scope-all")
+                yield Button("This project", id="scope-project")
+                yield Button("Worktrees", id="scope-worktrees")
+            yield Input(value=self.initial_query, placeholder="⌕  Search sessions…", id="filter")
+            yield DataTable(id="session-list", cursor_type="row", zebra_stripes=True,
+                            show_row_labels=False, cell_padding=1,
+                            cursor_foreground_priority="css", cursor_background_priority="css")
+            yield Static(id="session-preview")
+            yield Static(id="picker-footer")
 
     def on_mount(self) -> None:
         self.all_sessions = list_sessions(include_worktrees=True)
         self.project_sessions = list_sessions(directory=str(self.app.state.cwd), include_worktrees=True)
         self.update_scope_label()
+        self.setup_columns()
         self.refresh_options(self.initial_query)
         self.query_one("#filter", Input).focus()
 
     def update_scope_label(self) -> None:
-        labels = {"all": "All projects", "project": "Current project + worktrees",
-                  "worktrees": "Worktrees only"}
-        self.query_one("#scope", Button).label = labels[self.scope]
+        for scope in ("all", "project", "worktrees"):
+            self.query_one(f"#scope-{scope}", Button).set_class(scope == self.scope, "active")
+
+    def setup_columns(self) -> None:
+        table = self.query_one("#session-list", DataTable)
+        available = min(140, max(48, int(self.app.size.width * .9))) - 16
+        location_width = max(20, int((available - 14) * .34))
+        title_width = max(20, available - 14 - location_width)
+        self.title_width = title_width
+        self.location_width = location_width
+        table.add_column("UPDATED", width=12)
+        table.add_column("SESSION", width=title_width)
+        table.add_column("PROJECT / WORKTREE", width=location_width)
 
     @staticmethod
     def is_worktree(cwd: str) -> bool:
         return "/.claude/worktrees/" in cwd.replace("\\", "/") or (Path(cwd) / ".git").is_file()
 
     def refresh_options(self, query: str) -> None:
-        options = self.query_one("#session-list", OptionList)
-        options.clear_options()
+        table = self.query_one("#session-list", DataTable)
+        table.clear()
         self.sessions = []
         source = self.project_sessions if self.scope == "project" else self.all_sessions
         for session in source:
@@ -245,41 +293,69 @@ class SessionPicker(ModalScreen[str | None]):
             inside_claude_worktree = "/.claude/worktrees/" in normalized
             project = (normalized.split("/.claude/worktrees/", 1)[0].rsplit("/", 1)[-1]
                        if inside_claude_worktree else path.name)
-            worktree = "  ·  worktree" if self.is_worktree(cwd) else ""
-            date = datetime.fromtimestamp(session.last_modified / 1000).strftime("%d/%m %H:%M")
-            branch = f"  ·  {session.git_branch}" if session.git_branch else ""
-            summary = " ".join((session.summary or "(untitled)").split())[:65]
-            label = f"{date}  [{project}] {summary}  ·  {cwd}{branch}{worktree}  ·  {session.session_id[:8]}"
-            searchable = f"{label} {session.session_id}"
+            custom_title = getattr(session, "custom_title", None)
+            title = " ".join((custom_title or session.summary or "(untitled)").split())
+            location = f"{project} / {path.name}" if self.is_worktree(cwd) else project
+            searchable = f"{title} {project} {cwd} {session.git_branch or ''} {getattr(session, 'tag', '') or ''} {session.session_id}"
             if query.casefold() in searchable.casefold():
                 self.sessions.append(session)
-                options.add_option(label[:220])
+                date = datetime.fromtimestamp(session.last_modified / 1000).strftime("%d %b %H:%M")
+                visible_title = title if len(title) < self.title_width else title[:self.title_width - 2] + "…"
+                title_cell = Text(visible_title, style="bold" if custom_title else "")
+                location_cell = Text(("◆ " if self.is_worktree(cwd) else "• ") +
+                                     middle_ellipsis(location, self.location_width - 3),
+                                     style="#d9a28c" if self.is_worktree(cwd) else "#b6aea7")
+                table.add_row(date, title_cell, location_cell, key=session.session_id)
+        if self.sessions:
+            table.move_cursor(row=0)
+            self.update_preview(0)
+        else:
+            self.query_one("#session-preview", Static).update("No matching sessions. Try another search or scope.")
+        self.query_one("#picker-footer", Static).update(
+            f"{len(self.sessions)} sessions  ·  ↑↓ select  ·  Enter {self.purpose}  ·  Tab controls  ·  Esc close")
+
+    def update_preview(self, index: int) -> None:
+        if not 0 <= index < len(self.sessions):
+            return
+        session = self.sessions[index]
+        title = getattr(session, "custom_title", None) or session.summary or "(untitled)"
+        first = f"{title[:100]}  ·  {session.git_branch or 'no branch'}  ·  {session.session_id[:8]}"
+        second = session.cwd or "Unknown directory"
+        try:
+            second = "~" + second[len(str(Path.home())):] if second.startswith(str(Path.home())) else second
+        except OSError:
+            pass
+        max_path = min(132, max(40, int(self.app.size.width * .9) - 12))
+        second = middle_ellipsis(second, max_path)
+        self.query_one("#session-preview", Static).update(first + "\n" + second)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "scope":
-            self.scope = {"all": "project", "project": "worktrees", "worktrees": "all"}[self.scope]
+        if event.button.id and event.button.id.startswith("scope-"):
+            self.scope = event.button.id.removeprefix("scope-")
             self.update_scope_label()
             self.refresh_options(self.query_one("#filter", Input).value)
+            self.query_one("#filter", Input).focus()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         self.refresh_options(event.value)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if self.sessions:
-            highlighted = self.query_one("#session-list", OptionList).highlighted
-            self.dismiss(self.sessions[highlighted if highlighted is not None else 0].session_id)
+            self.dismiss(self.sessions[self.query_one("#session-list", DataTable).cursor_row].session_id)
 
     def on_key(self, event: events.Key) -> None:
         if self.focused and self.focused.id == "filter" and event.key in ("up", "down"):
-            options = self.query_one("#session-list", OptionList)
-            if options.option_count:
-                current = options.highlighted if options.highlighted is not None else 0
-                options.highlighted = max(0, min(options.option_count - 1,
-                                                  current + (-1 if event.key == "up" else 1)))
+            table = self.query_one("#session-list", DataTable)
+            if table.row_count:
+                table.move_cursor(row=max(0, min(table.row_count - 1,
+                                                 table.cursor_row + (-1 if event.key == "up" else 1))))
             event.stop()
 
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        self.dismiss(self.sessions[event.option_index].session_id)
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        self.update_preview(event.cursor_row)
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        self.dismiss(self.sessions[event.cursor_row].session_id)
 
     def key_escape(self) -> None:
         self.dismiss(None)
