@@ -50,7 +50,7 @@ claude-credits resume
 claude-credits resume SESSION_ID
 ```
 
-The full-screen interface renders Markdown, tool calls, and the cost after each response. Scroll with Page Up/Page Down or the mouse. Enter sends a message; Shift+Enter inserts a newline. If the terminal does not distinguish Shift+Enter, use Ctrl+O. You can also send with Ctrl+S or the Send button. Up/Down navigates input history, F2 opens the session picker, Ctrl+C interrupts a response, and Ctrl+Q quits.
+The full-screen interface renders Markdown, tool calls, and the cost after each response. Scroll with Page Up/Page Down or the mouse. Enter sends a message; Shift+Enter inserts a newline. If the terminal does not distinguish Shift+Enter, use Ctrl+O. You can also send with Ctrl+S or the Send button. Type `/` to browse commands with descriptions; use Up/Down, Enter or Tab, or click a command. Commands supplied by Claude appear after the first response, and other `/` commands are passed through to the Agent SDK. Some commands tied to Claude's own terminal may require the Claude CLI. F2 opens the session picker. Ctrl+C interrupts a response or quits when idle; Ctrl+Q always quits.
 
 The session picker searches across projects and worktrees, with an option to limit results to the current project. The default `manual` mode prompts for actions that need permission. Other modes are available through `/mode acceptEdits`, `/mode auto`, `/mode dontAsk`, and `/mode plan`. Use `--classic` for output in the current terminal instead of the full-screen interface.
 

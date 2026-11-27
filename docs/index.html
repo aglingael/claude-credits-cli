@@ -56,13 +56,13 @@ claude-credits resume SESSION_ID</code></pre>
       </section>
       <section id="commandes">
         <div class="kicker">05 · Control</div><h2>Commands</h2>
-        <p><code>claude-credits --help</code> lists startup options. Inside the interface, <code>/help</code> lists interactive commands.</p>
+        <p><code>claude-credits --help</code> lists startup options. Inside the interface, type <code>/</code> to browse commands and descriptions. Use the arrow keys to scroll, Enter or Tab to select, or click a command. Claude's available commands appear after the first response; other slash commands are passed through to the Agent SDK. Commands tied to Claude's own terminal may require the Claude CLI.</p>
         <div class="commands"><div><code>/sessions</code><span>Browse sessions.</span></div><div><code>/resume ID</code><span>Resume a session.</span></div><div><code>/new</code><span>Start a conversation.</span></div><div><code>/cwd DIRECTORY</code><span>Change the working directory.</span></div><div><code>/model NAME</code><span>Choose a model.</span></div><div><code>/effort LEVEL</code><span>Set reasoning effort.</span></div><div><code>/mode MODE</code><span>Change permissions.</span></div><div><code>/cost</code><span>Show tracked spending.</span></div><div><code>/balance USD</code><span>Set an estimated starting balance.</span></div><div><code>/copy</code><span>Copy the last response.</span></div><div><code>/exit</code><span>Quit.</span></div></div>
         <p>The default <code>manual</code> mode asks for confirmation when an action requires permission. Questions from Claude open a response form. Other modes are <code>acceptEdits</code>, <code>auto</code>, <code>dontAsk</code>, and <code>plan</code>.</p>
       </section>
       <section id="raccourcis">
         <div class="kicker">06 · Navigate</div><h2>Shortcuts</h2>
-        <div class="shortcuts"><div><kbd>Enter</kbd><span>Send</span></div><div><kbd>Shift</kbd> + <kbd>Enter</kbd><span>New line</span></div><div><kbd>Ctrl</kbd> + <kbd>O</kbd><span>New line if Shift+Enter is unavailable</span></div><div><kbd>↑</kbd> / <kbd>↓</kbd><span>Input history</span></div><div><kbd>F2</kbd><span>Session picker</span></div><div><kbd>Page ↑</kbd> / <kbd>Page ↓</kbd><span>Scroll messages</span></div><div><kbd>Ctrl</kbd> + <kbd>C</kbd><span>Interrupt</span></div><div><kbd>Ctrl</kbd> + <kbd>Q</kbd><span>Quit</span></div></div>
+        <div class="shortcuts"><div><kbd>Enter</kbd><span>Send, or select a highlighted slash command</span></div><div><kbd>Shift</kbd> + <kbd>Enter</kbd><span>New line</span></div><div><kbd>Ctrl</kbd> + <kbd>O</kbd><span>New line if Shift+Enter is unavailable</span></div><div><kbd>↑</kbd> / <kbd>↓</kbd><span>Input history or slash menu navigation</span></div><div><kbd>F2</kbd><span>Session picker</span></div><div><kbd>Page ↑</kbd> / <kbd>Page ↓</kbd><span>Scroll messages</span></div><div><kbd>Ctrl</kbd> + <kbd>C</kbd><span>Interrupt, or quit when idle</span></div><div><kbd>Ctrl</kbd> + <kbd>Q</kbd><span>Quit</span></div></div>
       </section>
       <section id="couts">
         <div class="kicker">07 · Track</div><h2>Costs and balance</h2>

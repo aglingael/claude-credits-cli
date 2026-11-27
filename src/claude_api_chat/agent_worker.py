@@ -46,7 +46,9 @@ def serialize(message) -> dict | None:
                 "result": message.result or "", "is_error": message.is_error,
                 "total_cost_usd": message.total_cost_usd}
     if isinstance(message, SystemMessage):
-        return {"type": "system", "session_id": message.data.get("session_id")}
+        return {"type": "system", "session_id": message.data.get("session_id"),
+                "slash_commands": message.data.get("slash_commands", []),
+                "terminal_slash_commands": message.data.get("terminal_slash_commands", [])}
     return None
 
 

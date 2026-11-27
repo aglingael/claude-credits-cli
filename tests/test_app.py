@@ -101,6 +101,69 @@ class TranscriptTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_send_button_and_ctrl_c_quit(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(90, 28)) as pilot:
+            await pilot.pause()
+            composer = app.query_one("#composer")
+            composer.insert("/help")
+            await pilot.pause()
+            self.assertTrue(await pilot.click("#send"))
+            await pilot.pause()
+            self.assertEqual(composer.text, "")
+            self.assertEqual(app.prompt_history, ["/help"])
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            self.assertFalse(app.is_running)
+
+    async def test_slash_menu_keyboard_mouse_and_passthrough(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(90, 28)) as pilot:
+            await pilot.pause()
+            composer = app.query_one("#composer")
+            composer.insert("/")
+            await pilot.pause()
+            self.assertTrue(app.slash_visible)
+            self.assertGreater(len(app.slash_matches), 5)
+            await pilot.press("down", "tab")
+            await pilot.pause()
+            self.assertFalse(app.slash_visible)
+            self.assertTrue(composer.text.startswith("/"))
+            composer.load_text("/co")
+            await pilot.pause()
+            self.assertIn("/cost", app.slash_matches)
+            menu = app.query_one("#slash-menu")
+            self.assertTrue(await pilot.click(menu, offset=(5, 1)))
+            await pilot.pause()
+            self.assertEqual(composer.text, "/copy ")
+            self.assertFalse(app.slash_visible)
+
+            class InitializedProcess:
+                pass
+
+            initialized = InitializedProcess()
+            app.state.process = initialized
+            app.receive_event(initialized, {"type": "system", "slash_commands": ["compact", "my-command"],
+                                            "terminal_slash_commands": ["doctor"]})
+            composer.load_text("/my")
+            await pilot.pause()
+            self.assertEqual(app.slash_matches, ["/my-command"])
+
+            class FakeProcess:
+                def __init__(self):
+                    self.stdin = io.StringIO()
+                def poll(self):
+                    return None
+
+            fake = FakeProcess()
+            app.state.process = fake
+            composer.load_text("/a-project-command argument")
+            app.action_send()
+            self.assertEqual(json.loads(fake.stdin.getvalue())["message"]["content"],
+                             "/a-project-command argument")
+            app.state.process = None
+            app.action_quit()
+
     async def test_multiline_submit_and_clipboard(self):
         app = ClaudeChatApp(args())
         async with app.run_test(size=(90, 28)) as pilot:
@@ -113,6 +176,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(composer.text, "line 1\nline 2")
             composer.clear()
             composer.insert("/help")
+            await pilot.press("enter")
             await pilot.press("enter")
             await pilot.pause()
             self.assertEqual(composer.text, "")
@@ -138,6 +202,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             composer = app.query_one("#composer")
             composer.insert("/help")
+            await pilot.press("enter")
             await pilot.press("enter")
             await pilot.pause()
             composer.insert("draft")

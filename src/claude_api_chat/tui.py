@@ -21,6 +21,7 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Footer, Header, Input, Label, Link, Markdown, OptionList, Static, TextArea
+from textual.widgets.option_list import Option
 
 from claude_agent_sdk import get_session_info, list_sessions
 
@@ -41,7 +42,18 @@ class Composer(TextArea):
         pass
 
     def _on_key(self, event: events.Key) -> None:
-        if event.key == "enter":
+        if self.app.slash_visible and event.key in ("up", "down", "tab", "enter", "escape"):
+            if event.key == "up":
+                self.app.move_slash(-1)
+            elif event.key == "down":
+                self.app.move_slash(1)
+            elif event.key == "escape":
+                self.app.hide_slash()
+            else:
+                self.app.choose_slash()
+            event.prevent_default()
+            event.stop()
+        elif event.key == "enter":
             self.post_message(self.Submitted())
             event.prevent_default()
             event.stop()
@@ -247,6 +259,10 @@ class ClaudeChatApp(App):
     #status { width: 1fr; height: 1; color: $text-muted; overflow: hidden; }
     #billing-status { width: auto; height: 1; }
     #conversation { height: 1fr; scrollbar-size: 1 1; padding: 1 2; }
+    #slash-menu { display: none; height: 10; max-height: 40%; margin: 0 2;
+                  border: round $accent; background: $surface; }
+    #slash-menu.visible { display: block; }
+    #slash-menu > .option-list--option-highlighted { background: $accent; color: $text; text-style: bold; }
     .speaker { width: 100%; height: 1; margin-top: 1; text-style: bold; }
     .user-label { color: cyan; }
     .assistant-label { color: $success; }
@@ -299,6 +315,35 @@ class ClaudeChatApp(App):
         self.prompt_history: list[str] = []
         self.history_index: int | None = None
         self.history_draft = ""
+        self.slash_visible = False
+        self.slash_dismissed = False
+        self.slash_dismissed_text = ""
+        self.slash_matches: list[str] = []
+        self.sdk_commands: set[str] = set()
+        self.terminal_commands: set[str] = set()
+
+    COMMAND_HELP = {
+        "/help": "Show local commands", "/sessions": "Browse sessions across projects and worktrees",
+        "/resume": "Resume a session by ID", "/new": "Start a new conversation",
+        "/clear": "Clear the conversation", "/model": "Choose a Claude model",
+        "/effort": "Set thinking effort", "/mode": "Set permission mode",
+        "/cwd": "Change working directory", "/cost": "Show spending in this tool",
+        "/balance": "Set a starting balance estimate", "/copy": "Copy the last answer",
+        "/exit": "Quit Claude Credits CLI",
+    }
+    CLAUDE_HELP = {
+        "/compact": "Summarize the conversation to free context",
+        "/context": "Show context window usage",
+        "/init": "Create project guidance for Claude",
+        "/review": "Review code changes",
+        "/memory": "Edit Claude memory files",
+        "/mcp": "Manage MCP connections",
+        "/permissions": "Manage tool permissions",
+        "/plan": "Enter planning mode",
+        "/status": "Show Claude session status",
+        "/usage": "Show Claude usage",
+        "/doctor": "Check Claude installation",
+    }
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -306,11 +351,12 @@ class ClaudeChatApp(App):
             yield Static(id="status")
             yield Link("Actual balance: Console ↗", url=BILLING_URL, id="billing-status")
         yield VerticalScroll(id="conversation")
+        yield OptionList(id="slash-menu")
         with Horizontal(id="composer-row"):
             yield Composer(placeholder="Type here · Enter to send · Shift+Enter for a new line",
                            id="composer", soft_wrap=True)
             yield Button("Send", id="send", variant="primary")
-        yield Static("Enter send · Shift+Enter newline (Ctrl+O fallback) · F2 sessions · Ctrl+Q quit", id="hint")
+        yield Static("Enter send · Shift+Enter newline · / commands · F2 sessions · Ctrl+C quit/interrupt", id="hint")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -368,7 +414,63 @@ class ClaudeChatApp(App):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "send":
+            self.screen.clear_selection()
             self.action_send()
+            self.query_one("#composer", Composer).focus()
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id == "composer":
+            self.refresh_slash()
+
+    def refresh_slash(self) -> None:
+        prompt = self.query_one("#composer", Composer).text
+        if self.slash_dismissed and prompt != self.slash_dismissed_text:
+            self.slash_dismissed = False
+        if not prompt.startswith("/") or " " in prompt or "\n" in prompt or self.slash_dismissed:
+            self.hide_slash()
+            if not prompt.startswith("/") or " " in prompt:
+                self.slash_dismissed = False
+            return
+        commands = set(self.COMMAND_HELP) | self.sdk_commands
+        matches = sorted(command for command in commands if command.startswith(prompt))
+        menu = self.query_one("#slash-menu", OptionList)
+        menu.clear_options()
+        self.slash_matches = matches
+        for command in matches:
+            description = self.COMMAND_HELP.get(command) or self.CLAUDE_HELP.get(command) or "Claude command"
+            if command in self.terminal_commands and command not in self.COMMAND_HELP:
+                description = "Claude terminal command · may require Claude CLI"
+            menu.add_option(Option(f"{command:<20} {description}", id=command))
+        self.slash_visible = bool(matches)
+        menu.set_class(self.slash_visible, "visible")
+        if matches:
+            menu.highlighted = 0
+
+    def hide_slash(self) -> None:
+        self.slash_visible = False
+        self.slash_dismissed = True
+        self.slash_dismissed_text = self.query_one("#composer", Composer).text
+        self.query_one("#slash-menu", OptionList).remove_class("visible")
+
+    def move_slash(self, offset: int) -> None:
+        menu = self.query_one("#slash-menu", OptionList)
+        if self.slash_matches:
+            menu.highlighted = (menu.highlighted + offset) % len(self.slash_matches)
+
+    def choose_slash(self, index: int | None = None) -> None:
+        menu = self.query_one("#slash-menu", OptionList)
+        selected = menu.highlighted if index is None else index
+        if selected is None or not 0 <= selected < len(self.slash_matches):
+            return
+        command = self.slash_matches[selected]
+        self.hide_slash()
+        composer = self.query_one("#composer", Composer)
+        composer.load_text(command + " ")
+        composer.focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_list.id == "slash-menu":
+            self.choose_slash(event.option_index)
 
     def on_composer_submitted(self, event: Composer.Submitted) -> None:
         self.action_send()
@@ -382,6 +484,7 @@ class ClaudeChatApp(App):
             self.history_index = len(self.prompt_history)
         self.history_index = max(0, self.history_index - 1)
         composer.load_text(self.prompt_history[self.history_index])
+        self.hide_slash()
 
     def on_composer_next(self, event: Composer.Next) -> None:
         if self.history_index is None:
@@ -419,6 +522,7 @@ class ClaudeChatApp(App):
         self.history_index = None
         self.history_draft = ""
         composer.clear()
+        self.hide_slash()
         if "\n" not in prompt and prompt.startswith("/") and self.command(prompt):
             return
         self.add_message("user", prompt)
@@ -479,7 +583,11 @@ class ClaudeChatApp(App):
             self.state.session_id = event["session_id"]
             self.update_status()
         kind = event.get("type")
-        if kind == "permission_request":
+        if kind == "system":
+            self.sdk_commands = {"/" + command.lstrip("/") for command in event.get("slash_commands", [])}
+            self.terminal_commands = {"/" + command.lstrip("/") for command in event.get("terminal_slash_commands", [])}
+            self.refresh_slash()
+        elif kind == "permission_request":
             if event.get("tool") == "AskUserQuestion":
                 self.ask_questions(process, event)
             else:
@@ -613,7 +721,7 @@ class ClaudeChatApp(App):
             self.busy = False
             self.add_note("Response interrupted · the session will resume with the next message.")
         else:
-            self.query_one("#composer", TextArea).clear()
+            self.action_quit()
 
     def action_quit(self) -> None:
         self.close_process()
