@@ -20,6 +20,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
+from textual.theme import Theme
 from textual.widgets import Button, DataTable, Header, Input, Label, Link, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 from rich.text import Text
@@ -129,10 +130,20 @@ def middle_ellipsis(value: str, width: int) -> str:
 
 class ActionHub(ModalScreen[str | None]):
     CSS = """
-    ActionHub { align: center middle; }
-    #action-card { width: 86%; height: 75%; border: round $accent;
-                   background: $surface; padding: 1 2; }
-    #action-list { height: 1fr; }
+    ActionHub { align: center middle; background: #10100fcc; }
+    #action-card { width: 84%; max-width: 112; height: 70%; max-height: 32;
+                   border: round #d97757; background: #242320; padding: 1 2; }
+    #action-title { height: 1; color: #f4eee8; text-style: bold; }
+    #action-subtitle { height: 1; color: #a99e96; }
+    #action-search { height: 2; margin-top: 1; padding: 0 1;
+                     border: none; border-bottom: solid #6b4c40;
+                     background: #34312e; color: #f4eee8; }
+    #action-search:focus { border-bottom: solid #d97757; background: #3d3834; }
+    #action-list { height: 1fr; background: #242320; scrollbar-size: 1 0; }
+    #action-list > .option-list--option-highlighted {
+        background: #704b3e; color: #fff4eb; text-style: bold;
+    }
+    #action-footer { height: 1; color: #a99e96; }
     """
     ACTIONS = (
         ("sessions-all", "Sessions · Browse all projects", "Search and resume any saved session"),
@@ -161,10 +172,12 @@ class ActionHub(ModalScreen[str | None]):
     )
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(id="action-card"):
-            yield Label("Actions · type to search · ↑↓ then Enter · Esc to close")
-            yield Input(placeholder="Search actions", id="action-search")
+        with Vertical(id="action-card"):
+            yield Label("Actions", id="action-title")
+            yield Static("Search sessions, settings, credits, and help", id="action-subtitle")
+            yield Input(placeholder="⌕  Search actions…", id="action-search")
             yield OptionList(id="action-list")
+            yield Static(id="action-footer")
 
     def on_mount(self) -> None:
         self.matches = list(self.ACTIONS)
@@ -177,9 +190,11 @@ class ActionHub(ModalScreen[str | None]):
         options = self.query_one("#action-list", OptionList)
         options.clear_options()
         for key, title, description in self.matches:
-            options.add_option(Option(f"{title:<37} {description}", id=key))
+            options.add_option(Option(f"{title:<34} {description[:62]}", id=key))
         if self.matches:
             options.highlighted = 0
+        self.query_one("#action-footer", Static).update(
+            f"{len(self.matches)} actions  ·  ↑↓ select  ·  PgUp/PgDn scroll  ·  Enter open  ·  Esc close")
 
     def on_input_changed(self, event: Input.Changed) -> None:
         self.refresh_options(event.value)
@@ -363,9 +378,9 @@ class SessionPicker(ModalScreen[str | None]):
 
 class SessionDetails(ModalScreen[str | None]):
     CSS = """
-    SessionDetails { align: center middle; }
-    #details-card { width: 82%; max-height: 78%; border: round $accent;
-                    background: $surface; padding: 1 2; }
+    SessionDetails { align: center middle; background: #10100fcc; }
+    #details-card { width: 82%; max-width: 112; max-height: 78%; border: round #d97757;
+                    background: #242320; padding: 1 2; }
     #details-text { height: auto; margin: 1 0; }
     #details-actions { height: 3; }
     #details-actions Button { margin-right: 1; }
@@ -417,9 +432,9 @@ class SessionDetails(ModalScreen[str | None]):
 
 class TextPrompt(ModalScreen[str | None]):
     CSS = """
-    TextPrompt { align: center middle; }
-    #text-prompt-card { width: 70%; height: 9; border: round $accent;
-                        background: $surface; padding: 1 2; }
+    TextPrompt { align: center middle; background: #10100fcc; }
+    #text-prompt-card { width: 70%; max-width: 100; height: 9; border: round #d97757;
+                        background: #242320; padding: 1 2; }
     #text-prompt-input { margin-top: 1; }
     """
 
@@ -447,9 +462,9 @@ class TextPrompt(ModalScreen[str | None]):
 
 class ApprovalScreen(ModalScreen[bool]):
     CSS = """
-    ApprovalScreen { align: center middle; }
-    #approval { width: 80%; max-height: 80%; border: round $warning;
-                background: $surface; padding: 1 2; }
+    ApprovalScreen { align: center middle; background: #10100fcc; }
+    #approval { width: 80%; max-width: 112; max-height: 80%; border: round #d4a66a;
+                background: #242320; padding: 1 2; }
     #approval-detail { height: auto; max-height: 12; overflow-y: auto; }
     #approval-buttons { height: 3; margin-top: 1; }
     """
@@ -485,9 +500,9 @@ class ApprovalScreen(ModalScreen[bool]):
 
 class QuestionScreen(ModalScreen[str | None]):
     CSS = """
-    QuestionScreen { align: center middle; }
-    #question-card { width: 80%; max-height: 80%; border: round $accent;
-                     background: $surface; padding: 1 2; }
+    QuestionScreen { align: center middle; background: #10100fcc; }
+    #question-card { width: 80%; max-width: 112; max-height: 80%; border: round #d97757;
+                     background: #242320; padding: 1 2; }
     #question-options { height: auto; max-height: 14; overflow-y: auto; }
     """
 
@@ -529,24 +544,48 @@ class QuestionScreen(ModalScreen[str | None]):
 
 class ClaudeChatApp(App):
     TITLE = "Claude Credits CLI"
+    THEME = Theme(
+        name="claude-credits",
+        primary="#d97757", secondary="#b96d51", accent="#d9a28c",
+        warning="#d4a66a", error="#c76d65", success="#8ba98b",
+        foreground="#e8e2dc", background="#171716", surface="#242320",
+        panel="#302d2a",
+        variables={
+            "footer-key-foreground": "#d9a28c",
+            "block-cursor-background": "#d9a28c",
+            "block-cursor-foreground": "#171716",
+            "input-selection-background": "#704b3e",
+        },
+    )
     CSS = """
-    Screen { layout: vertical; background: $background; }
-    Header { background: $primary-background; }
-    #status-row { height: 1; padding: 0 1; background: $surface; }
-    #status { width: 1fr; height: 1; color: $text-muted; overflow: hidden; }
+    Screen { layout: vertical; background: #171716; color: #e8e2dc; }
+    Header { background: #302d2a; color: #f4eee8; }
+    Button { background: #34312e; color: #e8e2dc; border: none; }
+    Button:hover, Button:focus { background: #704b3e; color: #fff4eb; }
+    Button.-primary { background: #b96d51; color: #171716; text-style: bold; }
+    Button.-primary:hover, Button.-primary:focus { background: #d97757; color: #171716; }
+    Link { color: #d9a28c; }
+    Link:hover, Link:focus { color: #f0bb9f; }
+    #status-row { height: 1; padding: 0 1; background: #242320; }
+    #status { width: 1fr; height: 1; color: #a99e96; overflow: hidden; }
     #billing-status { width: auto; height: 1; }
     #conversation { height: 1fr; scrollbar-size: 1 1; padding: 1 2; align: center top; }
-    #slash-menu { display: none; height: 10; max-height: 40%; margin: 0 2;
-                  border: round $accent; background: $surface; }
-    #slash-menu.visible { display: block; }
-    #slash-menu > .option-list--option-highlighted { background: $accent; color: $text; text-style: bold; }
+    #slash-wrap { display: none; height: 12; max-height: 40%; align: center top; }
+    #slash-wrap.visible { display: block; }
+    #slash-heading { width: 88%; max-width: 132; height: 1; padding: 0 1;
+                     background: #302d2a; color: #b7aaa1; text-style: bold; }
+    #slash-menu { width: 88%; max-width: 132; height: 1fr;
+                  border: round #6b4c40; background: #242320; scrollbar-size: 1 0; }
+    #slash-menu > .option-list--option-highlighted {
+        background: #704b3e; color: #fff4eb; text-style: bold;
+    }
     .speaker { width: 100%; max-width: 132; height: 1; margin-top: 1; text-style: bold; }
-    .user-label { color: #73c5d8; }
-    .assistant-label { color: #db997c; }
+    .user-label { color: #d9a28c; }
+    .assistant-label { color: #f4eee8; }
     .message { width: 100%; max-width: 132; height: auto; padding: 0 1; }
-    .user-message { background: #263039; margin-bottom: 1; }
+    .user-message { background: #302d2a; margin-bottom: 1; }
     .assistant-message { background: transparent; }
-    .tool { width: 100%; max-width: 132; color: #9b9b9a; padding-left: 1; height: auto; }
+    .tool { width: 100%; max-width: 132; color: #a99e96; padding-left: 1; height: auto; }
     .cost { width: 100%; max-width: 132; color: #d4a66a; padding-left: 1; height: auto; }
     .billing-note { width: 100%; max-width: 132; height: auto; padding-left: 1; }
     .billing-note Static { width: auto; height: auto; }
@@ -556,7 +595,7 @@ class ClaudeChatApp(App):
     #composer { width: 1fr; height: 100%; border: none; background: #242320; }
     #send { width: 12; height: 3; margin: 0 1; }
     #commands { width: 18; height: 3; margin: 0; }
-    #hint { height: 1; padding: 0 1; color: $text-muted; }
+    #hint { height: 1; padding: 0 1; background: #242320; color: #a99e96; }
     """
     BINDINGS = [
         Binding("ctrl+s", "send", "Send", show=False, priority=True),
@@ -570,6 +609,8 @@ class ClaudeChatApp(App):
 
     def __init__(self, args) -> None:
         super().__init__()
+        self.register_theme(self.THEME)
+        self.theme = self.THEME.name
         self.state = core.ChatState(
             cwd=Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd(),
             model=args.model, effort=args.effort,
@@ -636,7 +677,9 @@ class ClaudeChatApp(App):
             yield Static(id="status")
             yield Link("Actual balance: Console ↗", url=BILLING_URL, id="billing-status")
         yield VerticalScroll(id="conversation")
-        yield OptionList(id="slash-menu")
+        with Vertical(id="slash-wrap"):
+            yield Static("SLASH COMMANDS  ·  type to filter", id="slash-heading")
+            yield OptionList(id="slash-menu")
         with Horizontal(id="composer-row"):
             yield Composer(placeholder="Message Claude · Enter send · Shift+Enter newline",
                            id="composer", soft_wrap=True)
@@ -907,7 +950,13 @@ class ClaudeChatApp(App):
                 self.slash_dismissed = False
             return
         commands = set(self.COMMAND_HELP) | set(self.CLAUDE_HELP) | self.sdk_commands
-        matches = sorted(command for command in commands if command.startswith(prompt))
+        matches = sorted(
+            (command for command in commands
+             if command.startswith(prompt) and not command.startswith("/_")),
+            key=lambda command: (0 if command in self.COMMAND_HELP else
+                                 1 if command in self.CLAUDE_HELP else 2,
+                                 command.casefold()),
+        )
         menu = self.query_one("#slash-menu", OptionList)
         menu.clear_options()
         self.slash_matches = matches
@@ -916,9 +965,9 @@ class ClaudeChatApp(App):
                            or self.CLAUDE_HELP.get(command) or "Claude command")
             if command in self.terminal_commands and command not in self.COMMAND_HELP:
                 description = "Claude terminal command · may require Claude CLI"
-            menu.add_option(Option(f"{command:<20} {description[:100]}", id=command))
+            menu.add_option(Option(f"{command:<20} {description[:95]}", id=command))
         self.slash_visible = bool(matches)
-        menu.set_class(self.slash_visible, "visible")
+        self.query_one("#slash-wrap", Vertical).set_class(self.slash_visible, "visible")
         if matches:
             menu.highlighted = 0
             status = (f"{len(matches)} commands · ↑↓ navigate · Page Up/Down scroll · Enter/Tab select"
@@ -931,7 +980,7 @@ class ClaudeChatApp(App):
         self.slash_visible = False
         self.slash_dismissed = True
         self.slash_dismissed_text = self.query_one("#composer", Composer).text
-        self.query_one("#slash-menu", OptionList).remove_class("visible")
+        self.query_one("#slash-wrap", Vertical).remove_class("visible")
         self.query_one("#hint", Static).update(self.DEFAULT_HINT)
 
     def move_slash(self, offset: int) -> None:

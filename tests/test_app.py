@@ -301,6 +301,8 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertTrue(app.slash_visible)
             self.assertGreater(len(app.slash_matches), 5)
+            self.assertEqual(app.slash_matches[0], "/balance")
+            self.assertFalse(any(command.startswith("/_") for command in app.slash_matches))
             await pilot.press("down", "tab")
             await pilot.pause()
             self.assertFalse(app.slash_visible)
@@ -311,7 +313,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             menu = app.query_one("#slash-menu")
             self.assertTrue(await pilot.click(menu, offset=(5, 1)))
             await pilot.pause()
-            self.assertEqual(composer.text, "/compact ")
+            self.assertEqual(composer.text, "/copy ")
             self.assertFalse(app.slash_visible)
 
             class InitializedProcess:
