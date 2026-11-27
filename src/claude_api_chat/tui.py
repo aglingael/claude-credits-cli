@@ -108,12 +108,18 @@ def history(session_id: str, limit: int = 500) -> list[tuple[str, str]]:
                                      if isinstance(block, dict) and block.get("type") == "text")
                 else:
                     text = ""
-                if text.strip() and not text.startswith("<local-command"):
+                if (text.strip() and not text.lstrip().startswith(
+                        ("<local-command", "<task-notification>", "<system-reminder>",
+                         "<command-name>"))):
                     if message_id:
                         if message_id in seen:
                             continue
                         seen.add(message_id)
-                    messages.append((role, text))
+                    if role == "assistant" and messages and messages[-1][0] == "assistant":
+                        _, previous = messages.pop()
+                        messages.append((role, previous + "\n\n" + text))
+                    else:
+                        messages.append((role, text))
     except OSError:
         return []
     return list(messages)
@@ -162,7 +168,7 @@ class ActionHub(ModalScreen[str | None]):
         ("refresh-commands", "Commands · Refresh", "Reload commands for this project"),
         ("cost", "Usage · Cost and balance", "Show tracked spending and balance estimate"),
         ("model", "Settings · Model", "Set the model with /model"),
-        ("mode", "Settings · Permissions", "Set the permission mode with /mode"),
+        ("mode", "Settings · Permissions", "Choose manual approval or allow-all mode"),
         ("cwd", "Settings · Working directory", "Change the project with /cwd"),
         ("copy", "Answer · Copy last", "Copy Claude's most recent answer"),
         ("billing", "Credits · Open Console", "Check actual credits in Claude Console"),
@@ -460,13 +466,16 @@ class TextPrompt(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class ApprovalScreen(ModalScreen[bool]):
+class ApprovalScreen(ModalScreen[str]):
     CSS = """
     ApprovalScreen { align: center middle; background: #10100fcc; }
-    #approval { width: 80%; max-width: 112; max-height: 80%; border: round #d4a66a;
+    #approval { width: 80%; max-width: 100; height: auto; max-height: 24; border: round #d4a66a;
                 background: #242320; padding: 1 2; }
     #approval-detail { height: auto; max-height: 12; overflow-y: auto; }
-    #approval-buttons { height: 3; margin-top: 1; }
+    #approval-hint { height: 2; color: #a99e96; margin-top: 1; }
+    #approval-buttons { height: 1; margin-top: 1; }
+    #approval-buttons Button { width: auto; min-width: 14; height: 1; margin-right: 1; }
+    #approval-buttons Button:focus { background: #704b3e; color: #fff4eb; text-style: bold; }
     """
 
     def __init__(self, tool: str, tool_input: dict) -> None:
@@ -478,24 +487,79 @@ class ApprovalScreen(ModalScreen[bool]):
         with VerticalScroll(id="approval"):
             yield Label(f"Allow Claude to use {self.tool}?")
             yield Static(json.dumps(self.tool_input, ensure_ascii=False, indent=2), id="approval-detail")
+            yield Static("Always allow remembers this tool for this project.\n"
+                         "Use Settings → Permissions for an allow-all mode.", id="approval-hint")
             with Horizontal(id="approval-buttons"):
                 yield Button("Allow once", id="allow", variant="success")
+                yield Button("Always allow tool", id="always")
                 yield Button("Deny", id="deny", variant="error")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(event.button.id == "allow")
+        self.dismiss(event.button.id)
 
     def on_mount(self) -> None:
-        self.query_one("#deny", Button).focus()
+        self.query_one("#allow", Button).focus()
 
     def on_key(self, event: events.Key) -> None:
         if event.key in ("left", "right"):
-            target = "#allow" if event.key == "left" else "#deny"
-            self.query_one(target, Button).focus()
+            ids = ("deny", "allow", "always")
+            current = self.focused.id if self.focused else "deny"
+            index = ids.index(current) if current in ids else 0
+            target = ids[(index + (-1 if event.key == "left" else 1)) % len(ids)]
+            self.query_one(f"#{target}", Button).focus()
             event.stop()
 
     def key_escape(self) -> None:
-        self.dismiss(False)
+        self.dismiss("deny")
+
+
+class ModePicker(ModalScreen[str | None]):
+    CSS = """
+    ModePicker { align: center middle; background: #10100fcc; }
+    #mode-card { width: 80%; max-width: 94; height: 17;
+                 border: round #d97757; background: #242320; padding: 1 2; }
+    #mode-title { height: 1; color: #f4eee8; text-style: bold; }
+    #mode-subtitle { height: 1; color: #a99e96; }
+    #mode-list { height: 1fr; margin-top: 1; background: #242320; }
+    #mode-list > .option-list--option-highlighted {
+        background: #704b3e; color: #fff4eb; text-style: bold;
+    }
+    #mode-footer { height: 1; color: #a99e96; }
+    """
+    MODES = (
+        ("manual", "Ask before actions", "Confirm tools that need permission"),
+        ("acceptEdits", "Accept edits", "Allow file edits; ask for other tools"),
+        ("auto", "Auto", "Let Claude classify each tool request"),
+        ("dontAsk", "Don't ask", "Deny tools without an allow rule"),
+        ("plan", "Plan", "Plan without executing changes"),
+        ("bypassPermissions", "Allow all tools", "Skip permission prompts for this run"),
+    )
+
+    def __init__(self, current: str) -> None:
+        super().__init__()
+        self.current = current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="mode-card"):
+            yield Label("Permission mode", id="mode-title")
+            yield Static("Choose how Claude handles tool requests", id="mode-subtitle")
+            yield OptionList(id="mode-list")
+            yield Static("↑↓ select  ·  Enter apply  ·  Esc close", id="mode-footer")
+
+    def on_mount(self) -> None:
+        options = self.query_one("#mode-list", OptionList)
+        for mode, title, description in self.MODES:
+            marker = "●" if mode == self.current else " "
+            options.add_option(Option(f"{marker} {title:<20} {description}", id=mode))
+        options.highlighted = next((index for index, item in enumerate(self.MODES)
+                                    if item[0] == self.current), 0)
+        options.focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self.MODES[event.option_index][0])
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
 
 
 class QuestionScreen(ModalScreen[str | None]):
@@ -568,6 +632,9 @@ class ClaudeChatApp(App):
     Link:hover, Link:focus { color: #f0bb9f; }
     #status-row { height: 1; padding: 0 1; background: #242320; }
     #status { width: 1fr; height: 1; color: #a99e96; overflow: hidden; }
+    #mode-switch { width: auto; min-width: 0; height: 1; padding: 0 1; margin-right: 1;
+                   background: #34312e; color: #e0b875; }
+    #mode-switch:hover, #mode-switch:focus { background: #704b3e; color: #fff4eb; }
     #billing-status { width: auto; height: 1; }
     #conversation { height: 1fr; scrollbar-size: 1 1; padding: 1 2; align: center top; }
     #slash-wrap { display: none; height: 12; max-height: 40%; align: center top; }
@@ -583,7 +650,8 @@ class ClaudeChatApp(App):
     .user-label { color: #e0b875; }
     .assistant-label { color: #e58a6b; }
     .message { width: 100%; max-width: 132; height: auto; padding: 0 1; }
-    .user-message { background: #302d2a; margin-bottom: 1; }
+    .user-message { background: #302d2a; padding: 1 1; margin-bottom: 1; }
+    .user-message MarkdownParagraph { margin: 0; }
     .assistant-message { background: transparent; }
     .tool { width: 100%; max-width: 132; color: #a99e96; padding-left: 1; height: auto; }
     .cost { width: 100%; max-width: 132; color: #d4a66a; padding-left: 1; height: auto; }
@@ -675,6 +743,7 @@ class ClaudeChatApp(App):
         yield Header()
         with Horizontal(id="status-row"):
             yield Static(id="status")
+            yield Button("manual ▾", id="mode-switch")
             yield Link("Actual balance: Console ↗", url=BILLING_URL, id="billing-status")
         yield VerticalScroll(id="conversation")
         with Vertical(id="slash-wrap"):
@@ -717,11 +786,12 @@ class ClaudeChatApp(App):
         if self.size.width < 120:
             status = f"{cwd.name[:28]}  ·  session {session}  ·  ${self.tool_spend:.4f} spent"
         else:
-            status = (f"{location}  ·  {model}  ·  {self.state.permission_mode}  ·  "
+            status = (f"{location}  ·  {model}  ·  "
                       f"session {session}  ·  spent here ${self.tool_spend:.4f}"
                       + (f"  ·  {balance}" if balance else ""))
         self.query_one("#status", Static).update(
             status)
+        self.query_one("#mode-switch", Button).label = f"{self.state.permission_mode} ▾"
 
     def on_resize(self, event: events.Resize) -> None:
         if self.is_mounted:
@@ -777,6 +847,8 @@ class ClaudeChatApp(App):
             self.query_one("#composer", Composer).focus()
         elif event.button.id == "commands":
             self.action_command_menu()
+        elif event.button.id == "mode-switch":
+            self.push_screen(ModePicker(self.state.permission_mode), self.set_permission_mode)
 
     def action_command_menu(self) -> None:
         self.push_screen(ActionHub(), self.action_chosen)
@@ -830,7 +902,9 @@ class ClaudeChatApp(App):
             self.add_note("Refreshing Claude commands for this project.")
         elif action in ("cost", "copy"):
             self.command("/" + action)
-        elif action in ("model", "mode", "cwd"):
+        elif action == "mode":
+            self.push_screen(ModePicker(self.state.permission_mode), self.set_permission_mode)
+        elif action in ("model", "cwd"):
             composer = self.query_one("#composer", Composer)
             composer.load_text("/" + action + " ")
             composer.focus()
@@ -846,6 +920,19 @@ class ClaudeChatApp(App):
             self.add_note("Shortcuts: Enter send · Shift+Enter newline · Ctrl+K actions · "
                           "/ commands · Tab controls · F2 sessions · Page Up/Down scroll · "
                           "Ctrl+C interrupt/quit · Ctrl+Q quit")
+
+    def set_permission_mode(self, mode: str | None) -> None:
+        if mode is None:
+            return
+        if self.busy:
+            self.notify("Wait for the response to finish before changing permissions.")
+            return
+        if mode != self.state.permission_mode:
+            self.close_process()
+            self.state.permission_mode = mode
+            self.add_note(f"Permission mode: {mode} · applies from the next request")
+            self.update_status()
+        self.query_one("#composer", Composer).focus()
 
     def prompt_session_metadata(self, kind: str) -> None:
         if not self.state.session_id:
@@ -1146,7 +1233,9 @@ class ClaudeChatApp(App):
                 self.ask_questions(process, event)
             else:
                 self.push_screen(ApprovalScreen(event.get("tool", "tool"), event.get("input") or {}),
-                                 lambda allowed: self.answer_permission(process, event["request_id"], allowed))
+                                 lambda choice: self.answer_permission(
+                                     process, event["request_id"], choice != "deny",
+                                     always_tool=event.get("tool") if choice == "always" else None))
         elif kind == "stream_event":
             delta = event.get("event", {}).get("delta", {})
             if delta.get("type") == "text_delta":
@@ -1224,17 +1313,20 @@ class ClaudeChatApp(App):
         self.push_screen(QuestionScreen(question), chosen)
 
     def answer_permission(self, process: subprocess.Popen, request_id: int, allowed: bool,
-                          answers: dict | None = None) -> None:
+                          answers: dict | None = None, always_tool: str | None = None) -> None:
         if process is not self.state.process or process.poll() is not None:
             return
         response = {"type": "permission_response", "request_id": request_id, "allow": allowed}
         if answers is not None:
             response["answers"] = answers
+        if allowed and always_tool:
+            response["always_tool"] = always_tool
         try:
             process.stdin.write(json.dumps(response) + "\n")
             process.stdin.flush()
             self.add_note("✓ Answer sent" if answers is not None else
-                          ("✓ Action allowed" if allowed else "✗ Action denied"))
+                          (f"✓ Always allow {always_tool} in this project" if always_tool else
+                           "✓ Action allowed" if allowed else "✗ Action denied"))
         except (BrokenPipeError, OSError, AttributeError):
             self.finish_error("Could not respond to the permission request.")
 
@@ -1319,13 +1411,16 @@ class ClaudeChatApp(App):
             self.update_status()
         elif command in ("/model", "/effort", "/mode", "/cwd"):
             if not value:
+                if command == "/mode":
+                    self.push_screen(ModePicker(self.state.permission_mode), self.set_permission_mode)
+                    return True
                 self.add_note(f"A value is required for {command}.")
                 return True
             if command == "/effort" and value not in ("low", "medium", "high", "xhigh", "max"):
                 self.add_note("Effort: low, medium, high, xhigh, max")
                 return True
-            if command == "/mode" and value not in ("manual", "acceptEdits", "auto", "dontAsk", "plan"):
-                self.add_note("Mode: manual, acceptEdits, auto, dontAsk, plan")
+            if command == "/mode" and value not in ("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions"):
+                self.add_note("Mode: manual, acceptEdits, auto, dontAsk, plan, bypassPermissions")
                 return True
             if command == "/cwd":
                 path = Path(value).expanduser().resolve()

@@ -40,7 +40,7 @@ def complete_command(text, index):
     elif line.startswith("/effort "):
         options = ("low", "medium", "high", "xhigh", "max")
     elif line.startswith("/mode "):
-        options = ("manual", "acceptEdits", "auto", "dontAsk", "plan")
+        options = ("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions")
     elif line.startswith("/"):
         options = COMMANDS
     else:
@@ -594,12 +594,12 @@ def local_command(prompt, state):
         else:
             print("Levels: low, medium, high, xhigh, max")
     elif command == "/mode":
-        if value in ("manual", "acceptEdits", "auto", "dontAsk", "plan"):
+        if value in ("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions"):
             close_process(state)
             state.permission_mode = value
             print(colored(f"Permissions: {value}", "2"))
         else:
-            print("Modes: manual, acceptEdits, auto, dontAsk, plan")
+            print("Modes: manual, acceptEdits, auto, dontAsk, plan, bypassPermissions")
     elif command == "/cwd":
         if value:
             directory = Path(value).expanduser().resolve()
@@ -752,13 +752,18 @@ def chat(args):
                         print(colored(f"\nAllow {event.get('tool', 'tool')} ?", "1;33"))
                         print(json.dumps(tool_input, ensure_ascii=False, indent=2))
                         try:
-                            allowed = input("Allow once? [y/N] ").strip().lower() in ("y", "yes")
+                            choice = input("Allow once [y], always allow this tool [a], deny [N]: ").strip().lower()
+                            allowed = choice in ("y", "yes", "a", "always")
                         except (EOFError, KeyboardInterrupt):
                             allowed = False
+                            choice = ""
                             print()
-                    state.process.stdin.write(json.dumps({"type": "permission_response",
+                    response = {"type": "permission_response",
                         "request_id": event.get("request_id"), "allow": allowed,
-                        "answers": answers}, ensure_ascii=False) + "\n")
+                        "answers": answers}
+                    if event.get("tool") != "AskUserQuestion" and choice in ("a", "always"):
+                        response["always_tool"] = event.get("tool")
+                    state.process.stdin.write(json.dumps(response, ensure_ascii=False) + "\n")
                     state.process.stdin.flush()
                 elif kind == "stream_event":
                     delta = event.get("event", {}).get("delta", {})
@@ -846,7 +851,7 @@ def main():
     parser.add_argument("--cwd", metavar="DIRECTORY", help="working directory (defaults to session or current directory)")
     parser.add_argument("--model", help="Claude model, such as sonnet or opus")
     parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"))
-    parser.add_argument("--permission-mode", choices=("manual", "acceptEdits", "auto", "dontAsk", "plan"),
+    parser.add_argument("--permission-mode", choices=("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions"),
                         help="Agent SDK permission mode (manual confirmation by default)")
     parser.add_argument("--max-budget-usd", type=float, metavar="USD", help="API cost limit for this Agent SDK process")
     parser.add_argument("--starting-balance-usd", type=float, metavar="USD",

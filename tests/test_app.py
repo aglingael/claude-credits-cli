@@ -49,6 +49,25 @@ class TranscriptTests(unittest.TestCase):
                                  [("user", "Hello"), ("assistant", "**Hi**")])
                 self.assertEqual(core.session_cost_total(session_id), 0.45)
 
+    def test_history_groups_assistant_steps_and_hides_internal_events(self):
+        with tempfile.TemporaryDirectory() as root:
+            session_id = str(uuid.uuid4())
+            path = Path(root) / "project" / f"{session_id}.jsonl"
+            path.parent.mkdir()
+            rows = [
+                {"type": "user", "message": {"content": "Ship it"}},
+                {"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "First step."}]}},
+                {"type": "user", "message": {"content": "<task-notification>internal</task-notification>"}},
+                {"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": "Done."}]}},
+                {"type": "user", "message": {"content": "<system-reminder>internal</system-reminder>"}},
+                {"type": "user", "message": {"content": "Thanks"}},
+            ]
+            path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+            with patch.object(core, "PROJECTS", Path(root)):
+                self.assertEqual(history(session_id),
+                                 [("user", "Ship it"), ("assistant", "First step.\n\nDone."),
+                                  ("user", "Thanks")])
+
     def test_agent_sdk_events_keep_tool_type_and_cost(self):
         message = AssistantMessage(content=[TextBlock("Hello"), ToolUseBlock(
             id="tool-1", name="Read", input={"file_path": "a.py"})], model="sonnet")
@@ -229,10 +248,10 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 decisions = []
                 app.push_screen(ApprovalScreen("Bash", {"command": "pwd"}), decisions.append)
                 await pilot.pause()
-                self.assertEqual(app.screen.focused.id, "deny")
-                await pilot.press("left", "enter")
+                self.assertEqual(app.screen.focused.id, "allow")
+                await pilot.press("right", "enter")
                 await pilot.pause()
-                self.assertEqual(decisions, [True])
+                self.assertEqual(decisions, ["always"])
                 app.action_quit()
 
     async def test_command_catalog_is_keyboard_accessible_before_first_prompt(self):
@@ -416,12 +435,13 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             async def receive_response(self):
                 decision = await self.options.can_use_tool("Bash", {"command": "pwd"}, None)
                 self.asserted_decision = decision.behavior
+                self.permission_updates = decision.updated_permissions
                 yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1,
                                     is_error=False, num_turns=1, session_id="s1",
                                     result="ok", total_cost_usd=0.01)
 
         request = '{"message":{"content":"hello"}}\n'
-        approval = '{"type":"permission_response","request_id":1,"allow":true}\n'
+        approval = '{"type":"permission_response","request_id":1,"allow":true,"always_tool":"Bash"}\n'
         with patch.object(agent_worker, "ClaudeSDKClient", FakeClient), \
              patch.object(agent_worker, "emit", events.append), \
              patch.object(sys, "stdin", io.StringIO(request + approval)):
@@ -430,10 +450,38 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clients[0].prompt, "hello")
         self.assertEqual(clients[0].options.permission_mode, "default")
         self.assertEqual(clients[0].asserted_decision, "allow")
+        self.assertEqual(clients[0].permission_updates[0].to_dict(), {
+            "type": "addRules", "destination": "localSettings", "behavior": "allow",
+            "rules": [{"toolName": "Bash"}],
+        })
         self.assertEqual(events[0]["type"], "command_catalog")
         self.assertEqual(events[0]["commands"][0]["description"], "A project command")
         self.assertEqual(events[1]["type"], "permission_request")
         self.assertEqual(events[2]["total_cost_usd"], 0.01)
+
+    async def test_worker_starts_in_bypass_mode(self):
+        clients = []
+
+        class FakeClient:
+            def __init__(self, options):
+                clients.append(self)
+                self.options = options
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            async def get_server_info(self):
+                return {}
+
+        with patch.object(agent_worker, "ClaudeSDKClient", FakeClient), \
+             patch.object(agent_worker, "emit"), \
+             patch.object(sys, "stdin", io.StringIO("")):
+            await agent_worker.run(args(cwd=str(Path.cwd()), resume=None,
+                                        permission_mode="bypassPermissions"))
+        self.assertEqual(clients[0].options.permission_mode, "bypassPermissions")
 
     async def test_permission_dialog_sends_choice(self):
         app = ClaudeChatApp(args())
@@ -451,6 +499,30 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.loads(process.stdin.getvalue())["allow"], True)
             finally:
                 app.state.process = None
+            app.action_quit()
+
+    async def test_always_allow_and_visible_bypass_mode(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(90, 28)) as pilot:
+            await pilot.pause()
+            process = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+            app.state.process = process
+            app.receive_event(process, {"type": "permission_request", "request_id": 9,
+                                        "tool": "Bash", "input": {"command": "pwd"}})
+            await pilot.pause()
+            await pilot.click("#always")
+            await pilot.pause()
+            response = json.loads(process.stdin.getvalue())
+            self.assertTrue(response["allow"])
+            self.assertEqual(response["always_tool"], "Bash")
+            app.state.process = None
+            await pilot.click("#mode-switch")
+            await pilot.pause()
+            self.assertEqual(app.screen.__class__.__name__, "ModePicker")
+            await pilot.press("end", "enter")
+            await pilot.pause()
+            self.assertEqual(app.state.permission_mode, "bypassPermissions")
+            self.assertIn("bypassPermissions", str(app.query_one("#mode-switch").label))
             app.action_quit()
 
     async def test_question_dialog_sends_answer(self):

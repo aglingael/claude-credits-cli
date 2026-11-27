@@ -13,7 +13,8 @@ from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient,
                               PermissionResultAllow, PermissionResultDeny)
 from claude_agent_sdk.types import (AssistantMessage, ResultMessage, StreamEvent,
                                     SystemMessage, TextBlock, ToolResultBlock,
-                                    ToolUseBlock, UserMessage)
+                                    ToolUseBlock, UserMessage, PermissionUpdate,
+                                    PermissionRuleValue)
 
 
 def emit(event: dict) -> None:
@@ -69,7 +70,13 @@ async def run(args) -> None:
             if answer.get("type") == "permission_response" and answer.get("request_id") == request_id:
                 if answer.get("allow"):
                     updated = {**tool_input, "answers": answer.get("answers", {})} if name == "AskUserQuestion" else tool_input
-                    return PermissionResultAllow(updated_input=updated)
+                    always = answer.get("always_tool") == name and name != "AskUserQuestion"
+                    permission_updates = [PermissionUpdate(
+                        type="addRules", rules=[PermissionRuleValue(tool_name=name)],
+                        behavior="allow", destination="localSettings",
+                    )] if always else None
+                    return PermissionResultAllow(updated_input=updated,
+                                                 updated_permissions=permission_updates)
                 return PermissionResultDeny(message="Denied by the user")
         return PermissionResultDeny(message="Interface closed")
 
