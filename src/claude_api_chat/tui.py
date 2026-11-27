@@ -580,8 +580,8 @@ class ClaudeChatApp(App):
         background: #704b3e; color: #fff4eb; text-style: bold;
     }
     .speaker { width: 100%; max-width: 132; height: 1; margin-top: 1; text-style: bold; }
-    .user-label { color: #d9a28c; }
-    .assistant-label { color: #f4eee8; }
+    .user-label { color: #e0b875; }
+    .assistant-label { color: #e58a6b; }
     .message { width: 100%; max-width: 132; height: auto; padding: 0 1; }
     .user-message { background: #302d2a; margin-bottom: 1; }
     .assistant-message { background: transparent; }
