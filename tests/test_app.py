@@ -71,6 +71,11 @@ class TranscriptTests(unittest.TestCase):
             self.assertEqual(auth.prompt_key(), "sk-ant-example")
         open_browser.assert_called_once_with(auth.KEYS_URL)
 
+    def test_auth_help(self):
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(auth.command(["--help"]), 0)
+        self.assertIn("auth [login|status|logout]", output.getvalue())
+
     def test_question_answer_numbers_and_free_text(self):
         options = [{"label": "Court"}, {"label": "Détaillé"}]
         self.assertEqual(core.parse_question_answer("2", options), "Détaillé")

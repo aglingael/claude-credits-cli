@@ -42,8 +42,12 @@ exécuter `uv tool update-shell` puis rouvrir le terminal.
 
 ```bash
 pipx install git+https://github.com/aglingael/claude-credits-cli.git
+claude-credits auth login
 claude-credits
 ```
+
+Si `ANTHROPIC_API_KEY` est déjà définie, l'étape `auth login` est facultative.
+La variable est utilisée automatiquement et a priorité sur la clé du coffre.
 
 Pour tester sans installation permanente :
 
@@ -90,6 +94,12 @@ autorisation ouvrent une fenêtre de confirmation, et les questions de Claude
 ouvrent un formulaire de réponse. `/mode acceptEdits`, `/mode auto`,
 `/mode dontAsk` et `/mode plan` permettent de changer de comportement.
 `--classic` utilise l'affichage simple dans le terminal courant.
+
+## Aide
+
+`claude-credits --help` affiche toutes les options de lancement.
+Dans l'interface, `/help` affiche les commandes interactives ;
+`claude-credits auth --help` affiche les commandes de gestion de la clé API.
 
 Une sélection du texte affiché avec la souris est copiée au presse-papiers.
 Sur macOS, la copie utilise aussi `pbcopy`.

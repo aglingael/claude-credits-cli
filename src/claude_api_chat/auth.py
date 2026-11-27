@@ -80,6 +80,12 @@ def ensure_interactive() -> bool:
 
 def command(arguments: list[str]) -> int:
     action = arguments[0] if arguments else "status"
+    if action in ("--help", "-h", "help"):
+        print("Usage : claude-credits auth [login|status|logout]")
+        print("  login   Configurer une clé API dans le coffre du système")
+        print("  status  Afficher la source de la clé, sans révéler sa valeur")
+        print("  logout  Supprimer la clé enregistrée dans le coffre")
+        return 0
     if action == "status":
         _, origin = source()
         print(f"Clé API disponible ({origin})." if origin else
