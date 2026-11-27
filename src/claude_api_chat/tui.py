@@ -23,7 +23,8 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Footer, Header, Input, Label, Link, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from claude_agent_sdk import get_session_info, list_sessions
+from claude_agent_sdk import (fork_session, get_session_info, list_sessions,
+                              rename_session, tag_session)
 
 from . import core
 from .auth import BILLING_URL
@@ -42,7 +43,11 @@ class Composer(TextArea):
         pass
 
     def _on_key(self, event: events.Key) -> None:
-        if self.app.slash_visible and event.key in ("up", "down", "tab", "enter", "escape"):
+        if event.key == "enter" and self.text.strip() in ("/menu", "/help"):
+            self.post_message(self.Submitted())
+            event.prevent_default()
+            event.stop()
+        elif self.app.slash_visible and event.key in ("up", "down", "tab", "enter", "escape"):
             if event.key == "up":
                 self.app.move_slash(-1)
             elif event.key == "down":
@@ -112,6 +117,84 @@ def history(session_id: str, limit: int = 500) -> list[tuple[str, str]]:
     return list(messages)
 
 
+class ActionHub(ModalScreen[str | None]):
+    CSS = """
+    ActionHub { align: center middle; }
+    #action-card { width: 86%; height: 75%; border: round $accent;
+                   background: $surface; padding: 1 2; }
+    #action-list { height: 1fr; }
+    """
+    ACTIONS = (
+        ("sessions-all", "Sessions · Browse all projects", "Search and resume any saved session"),
+        ("sessions-project", "Sessions · Current project", "Search this project and its worktrees"),
+        ("sessions-worktrees", "Sessions · Worktrees", "Search sessions in worktrees"),
+        ("session-current", "Session · Current status", "See title, branch, directory, ID, and cost"),
+        ("session-inspect", "Session · Inspect another", "Choose any session to view its details"),
+        ("fork-current", "Session · Fork current", "Branch this conversation and continue in the fork"),
+        ("fork-choose", "Session · Fork another", "Choose a saved session to branch"),
+        ("rename", "Session · Rename current", "Give this conversation a useful title"),
+        ("tag", "Session · Tag current", "Organize this conversation with a label"),
+        ("untag", "Session · Remove tag", "Clear the current session's label"),
+        ("copy-id", "Session · Copy ID", "Copy the current session identifier"),
+        ("new", "Session · Start new", "Start a new conversation in this directory"),
+        ("slash", "Commands · Browse all", "Browse Claude and local slash commands"),
+        ("refresh-commands", "Commands · Refresh", "Reload commands for this project"),
+        ("cost", "Usage · Cost and balance", "Show tracked spending and balance estimate"),
+        ("model", "Settings · Model", "Set the model with /model"),
+        ("mode", "Settings · Permissions", "Set the permission mode with /mode"),
+        ("cwd", "Settings · Working directory", "Change the project with /cwd"),
+        ("copy", "Answer · Copy last", "Copy Claude's most recent answer"),
+        ("billing", "Credits · Open Console", "Check actual credits in Claude Console"),
+        ("auth-status", "Credits · API key status", "Show where the API key comes from"),
+        ("docs", "Help · Open documentation", "Read setup and usage guidance"),
+        ("help", "Help · Shortcuts", "Show keyboard shortcuts and help"),
+    )
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="action-card"):
+            yield Label("Actions · type to search · ↑↓ then Enter · Esc to close")
+            yield Input(placeholder="Search actions", id="action-search")
+            yield OptionList(id="action-list")
+
+    def on_mount(self) -> None:
+        self.matches = list(self.ACTIONS)
+        self.refresh_options("")
+        self.query_one("#action-search", Input).focus()
+
+    def refresh_options(self, query: str) -> None:
+        self.matches = [item for item in self.ACTIONS
+                        if query.casefold() in " ".join(item).casefold()]
+        options = self.query_one("#action-list", OptionList)
+        options.clear_options()
+        for key, title, description in self.matches:
+            options.add_option(Option(f"{title:<37} {description}", id=key))
+        if self.matches:
+            options.highlighted = 0
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.refresh_options(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        options = self.query_one("#action-list", OptionList)
+        if self.matches:
+            self.dismiss(self.matches[options.highlighted or 0][0])
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self.matches[event.option_index][0])
+
+    def on_key(self, event: events.Key) -> None:
+        if self.focused and self.focused.id == "action-search" and event.key in ("up", "down", "pageup", "pagedown"):
+            options = self.query_one("#action-list", OptionList)
+            if options.option_count:
+                step = {"up": -1, "down": 1, "pageup": -8, "pagedown": 8}[event.key]
+                options.highlighted = max(0, min(options.option_count - 1,
+                                                  (options.highlighted or 0) + step))
+            event.stop()
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
+
+
 class SessionPicker(ModalScreen[str | None]):
     CSS = """
     SessionPicker { align: center middle; }
@@ -119,32 +202,50 @@ class SessionPicker(ModalScreen[str | None]):
     #session-list { height: 1fr; }
     """
 
+    def __init__(self, scope: str = "all", purpose: str = "resume", query: str = "") -> None:
+        super().__init__()
+        self.scope = scope
+        self.purpose = purpose
+        self.initial_query = query
+
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="picker"):
-            yield Label("Resume a session · all projects and worktrees · Esc to close")
-            yield Button("All projects", id="scope")
-            yield Input(placeholder="Filter by title or directory", id="filter")
+            yield Label(f"{self.purpose.title()} a session · ↑↓ then Enter · Esc to close")
+            yield Button(id="scope")
+            yield Input(value=self.initial_query, placeholder="Filter by title or directory", id="filter")
             yield OptionList(id="session-list")
 
     def on_mount(self) -> None:
-        self.current_only = False
-        self.all_sessions = list_sessions(limit=150, include_worktrees=True)
-        self.project_sessions = None
-        self.refresh_options("")
+        self.all_sessions = list_sessions(include_worktrees=True)
+        self.project_sessions = list_sessions(directory=str(self.app.state.cwd), include_worktrees=True)
+        self.update_scope_label()
+        self.refresh_options(self.initial_query)
         self.query_one("#filter", Input).focus()
+
+    def update_scope_label(self) -> None:
+        labels = {"all": "All projects", "project": "Current project + worktrees",
+                  "worktrees": "Worktrees only"}
+        self.query_one("#scope", Button).label = labels[self.scope]
+
+    @staticmethod
+    def is_worktree(cwd: str) -> bool:
+        return "/.claude/worktrees/" in cwd.replace("\\", "/") or (Path(cwd) / ".git").is_file()
 
     def refresh_options(self, query: str) -> None:
         options = self.query_one("#session-list", OptionList)
         options.clear_options()
         self.sessions = []
-        for session in (self.project_sessions if self.current_only else self.all_sessions):
+        source = self.project_sessions if self.scope == "project" else self.all_sessions
+        for session in source:
             cwd = session.cwd or "?"
+            if self.scope == "worktrees" and not self.is_worktree(cwd):
+                continue
             path = Path(cwd)
             normalized = cwd.replace("\\", "/")
             inside_claude_worktree = "/.claude/worktrees/" in normalized
             project = (normalized.split("/.claude/worktrees/", 1)[0].rsplit("/", 1)[-1]
                        if inside_claude_worktree else path.name)
-            worktree = "  ·  worktree" if inside_claude_worktree or (path / ".git").is_file() else ""
+            worktree = "  ·  worktree" if self.is_worktree(cwd) else ""
             date = datetime.fromtimestamp(session.last_modified / 1000).strftime("%d/%m %H:%M")
             branch = f"  ·  {session.git_branch}" if session.git_branch else ""
             summary = " ".join((session.summary or "(untitled)").split())[:65]
@@ -156,11 +257,8 @@ class SessionPicker(ModalScreen[str | None]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "scope":
-            self.current_only = not self.current_only
-            event.button.label = "Current project + worktrees" if self.current_only else "All projects"
-            if self.current_only and self.project_sessions is None:
-                self.project_sessions = list_sessions(directory=str(self.app.state.cwd),
-                                                      limit=150, include_worktrees=True)
+            self.scope = {"all": "project", "project": "worktrees", "worktrees": "all"}[self.scope]
+            self.update_scope_label()
             self.refresh_options(self.query_one("#filter", Input).value)
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -182,6 +280,90 @@ class SessionPicker(ModalScreen[str | None]):
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(self.sessions[event.option_index].session_id)
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
+
+
+class SessionDetails(ModalScreen[str | None]):
+    CSS = """
+    SessionDetails { align: center middle; }
+    #details-card { width: 82%; max-height: 78%; border: round $accent;
+                    background: $surface; padding: 1 2; }
+    #details-text { height: auto; margin: 1 0; }
+    #details-actions { height: 3; }
+    #details-actions Button { margin-right: 1; }
+    """
+
+    def __init__(self, session, state: str = "Saved") -> None:
+        super().__init__()
+        self.session = session
+        self.session_state = state
+
+    def compose(self) -> ComposeResult:
+        session = self.session
+        lines = [f"Title: {session.custom_title or session.summary or '(untitled)'}",
+                 f"State: {self.session_state}",
+                 f"Session ID: {session.session_id}",
+                 f"Directory: {session.cwd or '?'}",
+                 f"Branch: {session.git_branch or '—'}",
+                 f"Tag: {session.tag or '—'}",
+                 f"Worktree: {'yes' if SessionPicker.is_worktree(session.cwd or '') else 'no'}",
+                 f"Updated: {datetime.fromtimestamp(session.last_modified / 1000).strftime('%Y-%m-%d %H:%M')}"]
+        cost = core.session_cost_total(session.session_id)
+        if cost is not None:
+            lines.append(f"Recorded cost: ${cost:.4f}")
+        with VerticalScroll(id="details-card"):
+            yield Label("Session details · ← → then Enter · Esc to close")
+            yield Static("\n".join(lines), id="details-text")
+            with Horizontal(id="details-actions"):
+                yield Button("Resume", id="resume", variant="primary")
+                yield Button("Fork", id="fork")
+                yield Button("Close", id="close")
+
+    def on_mount(self) -> None:
+        self.query_one("#resume", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id)
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("left", "right"):
+            ids = ("resume", "fork", "close")
+            current = self.focused.id if self.focused else "resume"
+            index = ids.index(current) if current in ids else 0
+            self.query_one(f"#{ids[(index + (-1 if event.key == 'left' else 1)) % len(ids)]}", Button).focus()
+            event.stop()
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
+
+
+class TextPrompt(ModalScreen[str | None]):
+    CSS = """
+    TextPrompt { align: center middle; }
+    #text-prompt-card { width: 70%; height: 9; border: round $accent;
+                        background: $surface; padding: 1 2; }
+    #text-prompt-input { margin-top: 1; }
+    """
+
+    def __init__(self, title: str, initial: str = "") -> None:
+        super().__init__()
+        self.title = title
+        self.initial = initial
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="text-prompt-card"):
+            yield Label(self.title + " · Enter to save · Esc to cancel")
+            yield Input(value=self.initial, id="text-prompt-input")
+
+    def on_mount(self) -> None:
+        self.query_one("#text-prompt-input", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        value = event.value.strip()
+        if value:
+            self.dismiss(value)
 
     def key_escape(self) -> None:
         self.dismiss(None)
@@ -347,13 +529,15 @@ class ClaudeChatApp(App):
         self.command_catalog_ready = False
 
     COMMAND_HELP = {
-        "/help": "Show local commands", "/sessions": "Browse sessions across projects and worktrees",
+        "/help": "Open the actions window", "/sessions": "Browse sessions across projects and worktrees",
         "/resume": "Resume a session by ID", "/new": "Start a new conversation",
         "/clear": "Clear the conversation", "/model": "Choose a Claude model",
         "/effort": "Set thinking effort", "/mode": "Set permission mode",
         "/cwd": "Change working directory", "/cost": "Show spending in this tool",
         "/balance": "Set a starting balance estimate", "/copy": "Copy the last answer",
-        "/exit": "Quit Claude Credits CLI", "/menu": "Browse every available command",
+        "/exit": "Quit Claude Credits CLI", "/menu": "Open the actions window",
+        "/fork": "Fork the active session", "/session": "Inspect the active session",
+        "/worktrees": "Browse sessions in worktrees",
     }
     CLAUDE_HELP = {
         "/compact": "Summarize the conversation to free context",
@@ -368,7 +552,7 @@ class ClaudeChatApp(App):
         "/usage": "Show Claude usage",
         "/doctor": "Check Claude installation",
     }
-    DEFAULT_HINT = "/menu or Ctrl+K: all commands · Tab: controls · Enter: select/send · Ctrl+C: quit/interrupt"
+    DEFAULT_HINT = "/menu or Ctrl+K: actions · Tab: controls · Enter: select/send · Ctrl+C: quit/interrupt"
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -380,7 +564,7 @@ class ClaudeChatApp(App):
         with Horizontal(id="composer-row"):
             yield Composer(placeholder="Type here · Enter to send · Shift+Enter for a new line",
                            id="composer", soft_wrap=True)
-            yield Button("Commands", id="commands")
+            yield Button("Menu · /menu", id="commands")
             yield Button("Send", id="send", variant="primary")
         yield Static(self.DEFAULT_HINT, id="hint")
         yield Footer()
@@ -395,7 +579,7 @@ class ClaudeChatApp(App):
         elif self.pick_at_start:
             self.action_sessions()
         else:
-            self.add_note("Ready to chat. Type /menu (or press Ctrl+K) to browse commands."
+            self.add_note("Ready to chat. Type /menu (or press Ctrl+K) to open the action menu."
                           " Previous shell commands remain in your terminal.")
             if self.starting_balance is None:
                 self.add_billing_note("Use /balance USD for a local estimate")
@@ -456,11 +640,154 @@ class ClaudeChatApp(App):
             self.action_command_menu()
 
     def action_command_menu(self) -> None:
+        self.push_screen(ActionHub(), self.action_chosen)
+
+    def action_slash_commands(self) -> None:
         composer = self.query_one("#composer", Composer)
         composer.load_text("/")
         self.slash_dismissed = False
         self.refresh_slash()
         composer.focus()
+
+    def action_chosen(self, action: str | None) -> None:
+        if self.busy and action in ("new", "refresh-commands"):
+            self.notify("Wait for the response to finish or press Ctrl+C to interrupt.")
+            return
+        if action is None:
+            self.query_one("#composer", Composer).focus()
+        elif action.startswith("sessions-"):
+            self.show_sessions(action.removeprefix("sessions-"))
+        elif action == "session-current":
+            if self.state.session_id:
+                self.show_session_details(self.state.session_id)
+            else:
+                self.add_note("No active session yet. Send a message or browse saved sessions.")
+        elif action == "session-inspect":
+            self.show_sessions("all", "inspect")
+        elif action == "fork-current":
+            if self.state.session_id:
+                self.fork_selected_session(self.state.session_id)
+            else:
+                self.add_note("No active session to fork yet.")
+        elif action == "fork-choose":
+            self.show_sessions("all", "fork")
+        elif action in ("rename", "tag"):
+            self.prompt_session_metadata(action)
+        elif action == "untag":
+            self.save_session_metadata("tag", None)
+        elif action == "copy-id":
+            if self.state.session_id:
+                self.copy_selected(self.state.session_id)
+                self.add_note("Session ID copied.")
+            else:
+                self.add_note("No active session yet.")
+        elif action == "new":
+            self.command("/new")
+        elif action == "slash":
+            self.action_slash_commands()
+        elif action == "refresh-commands":
+            self.close_process()
+            self.reload_command_catalog()
+            self.add_note("Refreshing Claude commands for this project.")
+        elif action in ("cost", "copy"):
+            self.command("/" + action)
+        elif action in ("model", "mode", "cwd"):
+            composer = self.query_one("#composer", Composer)
+            composer.load_text("/" + action + " ")
+            composer.focus()
+        elif action == "billing":
+            self.open_url(BILLING_URL)
+        elif action == "auth-status":
+            from .auth import source
+            _, key_source = source()
+            self.add_note(f"API key source: {key_source or 'not configured'}")
+        elif action == "docs":
+            self.open_url("https://aglingael.github.io/claude-credits-cli/")
+        elif action == "help":
+            self.add_note("Shortcuts: Enter send · Shift+Enter newline · Ctrl+K actions · "
+                          "/ commands · Tab controls · F2 sessions · Page Up/Down scroll · "
+                          "Ctrl+C interrupt/quit · Ctrl+Q quit")
+
+    def prompt_session_metadata(self, kind: str) -> None:
+        if not self.state.session_id:
+            self.add_note("No active session yet.")
+            return
+        session = get_session_info(self.state.session_id)
+        initial = ((session.custom_title if kind == "rename" else session.tag) or "") if session else ""
+        title = "Rename current session" if kind == "rename" else "Tag current session"
+        self.push_screen(TextPrompt(title, initial),
+                         lambda value: self.save_session_metadata(kind, value) if value else None)
+
+    def save_session_metadata(self, kind: str, value: str | None) -> None:
+        session_id = self.state.session_id
+        if not session_id:
+            self.add_note("No active session yet.")
+            return
+        info = get_session_info(session_id)
+        if info is None:
+            self.add_note("Session metadata is unavailable.")
+            return
+        try:
+            if kind == "rename":
+                rename_session(session_id, value, directory=info.cwd or None)
+            else:
+                tag_session(session_id, value, directory=info.cwd or None)
+        except (OSError, ValueError, RuntimeError) as error:
+            self.add_note(f"Could not update session: {error}", "cost")
+            return
+        self.add_note("Session renamed." if kind == "rename" else
+                      ("Session tag updated." if value else "Session tag removed."))
+
+    def show_sessions(self, scope: str = "all", purpose: str = "resume", query: str = "") -> None:
+        if self.busy:
+            self.notify("Wait for the response to finish.")
+            return
+        self.push_screen(SessionPicker(scope, purpose, query),
+                         lambda session_id: self.session_action_chosen(session_id, purpose))
+
+    def session_action_chosen(self, session_id: str | None, purpose: str) -> None:
+        if not session_id:
+            return
+        if purpose == "resume":
+            self.open_session(session_id)
+        elif purpose == "inspect":
+            self.show_session_details(session_id)
+        elif purpose == "fork":
+            self.fork_selected_session(session_id)
+
+    def show_session_details(self, session_id: str) -> None:
+        session = get_session_info(session_id)
+        if session is None:
+            self.add_note("Session metadata is unavailable.")
+            return
+        state = ("Responding" if self.busy else "Ready") if session_id == self.state.session_id else "Saved"
+        self.push_screen(SessionDetails(session, state),
+                         lambda action: self.session_details_chosen(action, session_id))
+
+    def session_details_chosen(self, action: str | None, session_id: str) -> None:
+        if action == "resume":
+            if self.busy:
+                self.notify("Wait for the response to finish.")
+                return
+            self.open_session(session_id)
+        elif action == "fork":
+            self.fork_selected_session(session_id)
+
+    def fork_selected_session(self, session_id: str) -> None:
+        if self.busy:
+            self.notify("Wait for the response to finish.")
+            return
+        session = get_session_info(session_id)
+        if session is None:
+            self.add_note("Session metadata is unavailable; cannot fork.")
+            return
+        try:
+            result = fork_session(session_id, directory=session.cwd or None)
+        except (OSError, ValueError, RuntimeError) as error:
+            self.add_note(f"Could not fork session: {error}", "cost")
+            return
+        self.open_session(result.session_id)
+        self.add_note(f"Forked from {session_id[:8]} · original session preserved.")
 
     def reload_command_catalog(self) -> None:
         self.sdk_commands.clear()
@@ -823,7 +1150,16 @@ class ClaudeChatApp(App):
             self.action_command_menu()
             return True
         elif command == "/sessions":
-            self.action_sessions()
+            self.show_sessions(query=value)
+        elif command == "/worktrees":
+            self.show_sessions("worktrees", query=value)
+        elif command == "/session":
+            self.action_chosen("session-current")
+        elif command == "/fork":
+            if value:
+                self.fork_selected_session(value)
+            else:
+                self.action_chosen("fork-current")
         elif command == "/resume":
             if value:
                 self.open_session(value)
@@ -892,10 +1228,7 @@ class ClaudeChatApp(App):
         return True
 
     def action_sessions(self) -> None:
-        if self.busy:
-            self.notify("Wait for the response to finish.")
-            return
-        self.push_screen(SessionPicker(), self.session_chosen)
+        self.show_sessions()
 
     def session_chosen(self, session_id: str | None) -> None:
         if session_id:

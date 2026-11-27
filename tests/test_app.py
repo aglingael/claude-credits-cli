@@ -14,8 +14,9 @@ from claude_api_chat import core
 from claude_api_chat import auth
 from claude_api_chat import agent_worker
 from claude_api_chat.agent_worker import serialize
-from claude_api_chat.tui import ApprovalScreen, ClaudeChatApp, history
+from claude_api_chat.tui import ActionHub, ApprovalScreen, ClaudeChatApp, SessionDetails, history
 from claude_agent_sdk.types import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
+from claude_agent_sdk import SDKSessionInfo
 
 
 def args(**overrides):
@@ -101,6 +102,82 @@ class TranscriptTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_typing_menu_opens_popup_and_worktree_scope_filters(self):
+        with tempfile.TemporaryDirectory() as root:
+            project = Path(root) / "project"
+            worktree = Path(root) / "branch"
+            project.mkdir()
+            worktree.mkdir()
+            (worktree / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+            sessions = [SDKSessionInfo(session_id="main", summary="Main", last_modified=0,
+                                       cwd=str(project)),
+                        SDKSessionInfo(session_id="branch", summary="Branch", last_modified=0,
+                                       cwd=str(worktree))]
+            app = ClaudeChatApp(args(cwd=str(project)))
+            with patch("claude_api_chat.tui.list_sessions", return_value=sessions):
+                async with app.run_test(size=(90, 28)) as pilot:
+                    app.query_one("#composer").insert("/menu")
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    self.assertIsInstance(app.screen, ActionHub)
+                    app.screen.query_one("#action-search").value = "Sessions · Worktrees"
+                    await pilot.pause()
+                    self.assertEqual(app.screen.matches[0][0], "sessions-worktrees")
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    self.assertEqual(app.screen.scope, "worktrees")
+                    self.assertEqual([session.session_id for session in app.screen.sessions], ["branch"])
+                    app.action_quit()
+
+    async def test_action_hub_search_and_fork_selected_session(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = SDKSessionInfo(session_id="source-id", summary="Build feature",
+                                    last_modified=0, cwd=root, git_branch="main")
+            app = ClaudeChatApp(args(cwd=root))
+            with patch("claude_api_chat.tui.list_sessions", return_value=[source]), \
+                 patch("claude_api_chat.tui.get_session_info", return_value=source), \
+                 patch("claude_api_chat.tui.fork_session", return_value=SimpleNamespace(session_id="fork-id")) as fork, \
+                 patch.object(app, "open_session") as open_session:
+                async with app.run_test(size=(90, 28)) as pilot:
+                    app.action_command_menu()
+                    await pilot.pause()
+                    app.screen.query_one("#action-search").value = "Fork another"
+                    await pilot.pause()
+                    self.assertEqual(len(app.screen.matches), 1)
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    self.assertEqual(app.screen.purpose, "fork")
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    fork.assert_called_once_with("source-id", directory=root)
+                    open_session.assert_called_once_with("fork-id")
+                    app.action_quit()
+
+    async def test_session_details_keyboard_and_metadata_actions(self):
+        source = SDKSessionInfo(session_id="source-id", summary="Build feature",
+                                last_modified=0, cwd="/tmp", git_branch="main", tag="active")
+        app = ClaudeChatApp(args())
+        with patch("claude_api_chat.tui.get_session_info", return_value=source), \
+             patch("claude_api_chat.tui.rename_session") as rename, \
+             patch("claude_api_chat.tui.tag_session") as tag, \
+             patch("claude_api_chat.tui.fork_session", return_value=SimpleNamespace(session_id="fork-id")) as fork, \
+             patch.object(app, "open_session") as open_session:
+            async with app.run_test(size=(90, 28)) as pilot:
+                app.state.session_id = "source-id"
+                app.action_chosen("session-current")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, SessionDetails)
+                self.assertIn("Tag: active", str(app.screen.query_one("#details-text").render()))
+                await pilot.press("right", "enter")
+                await pilot.pause()
+                fork.assert_called_once_with("source-id", directory="/tmp")
+                open_session.assert_called_once_with("fork-id")
+                app.save_session_metadata("rename", "Useful title")
+                app.save_session_metadata("tag", "important")
+                rename.assert_called_once_with("source-id", "Useful title", directory="/tmp")
+                tag.assert_called_once_with("source-id", "important", directory="/tmp")
+                app.action_quit()
+
     async def test_session_picker_and_approval_work_with_keyboard(self):
         app = ClaudeChatApp(args())
         sessions = [SimpleNamespace(cwd="/tmp/example", last_modified=0, git_branch="",
@@ -135,6 +212,11 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             app.state.process = None
             await pilot.press("ctrl+k")
             await pilot.pause()
+            self.assertIsInstance(app.screen, ActionHub)
+            await pilot.press("escape")
+            await pilot.pause()
+            app.action_slash_commands()
+            await pilot.pause()
             self.assertTrue(app.slash_visible)
             self.assertEqual(len(app.slash_matches), len(app.COMMAND_HELP) +
                              len(app.CLAUDE_HELP) - len(set(app.COMMAND_HELP) & set(app.CLAUDE_HELP)) + 160)
@@ -147,15 +229,16 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.query_one("#composer").text, "/project-command-159 ")
             self.assertFalse(app.slash_visible)
             self.assertTrue(app.command("/menu"))
-            self.assertTrue(app.slash_visible)
-            self.assertEqual(app.query_one("#composer").text, "/")
-            app.hide_slash()
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ActionHub)
+            await pilot.press("escape")
+            await pilot.pause()
             app.query_one("#composer").clear()
             await pilot.press("tab")
             self.assertEqual(app.focused.id, "commands")
             await pilot.press("enter")
             await pilot.pause()
-            self.assertTrue(app.slash_visible)
+            self.assertIsInstance(app.screen, ActionHub)
             app.action_quit()
 
     async def test_send_button_and_ctrl_c_quit(self):
