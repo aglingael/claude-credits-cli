@@ -704,6 +704,12 @@ class ClaudeChatApp(App):
         self.scroll_if_following()
         return widget
 
+    def on_markdown_table_of_contents_updated(self, event: Markdown.TableOfContentsUpdated) -> None:
+        for table in event.markdown.query("MarkdownTableContent"):
+            columns = len(table.headers)
+            if columns > 1:
+                table.styles.grid_columns = " ".join("1fr" for _ in range(columns))
+
     def scroll_if_following(self) -> None:
         area = self.query_one("#conversation", VerticalScroll)
         if area.is_vertical_scroll_end or area.max_scroll_y == 0:

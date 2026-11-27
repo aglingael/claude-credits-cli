@@ -105,10 +105,17 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
     async def test_wide_conversation_uses_readable_column(self):
         app = ClaudeChatApp(args())
         async with app.run_test(size=(160, 42)) as pilot:
-            message = app.add_message("assistant", "A long response with a table.\n\n| One | Two |\n| --- | --- |\n| Value | Value |")
+            message = app.add_message(
+                "assistant", "A response with a table.\n\n| Phone | Result |\n| --- | --- |\n| "
+                "Build des stores 1.3 sur iPhone ou Android, la vidéo se fabrique | "
+                + "A long explanation that must wrap within its column. " * 4 + " |")
             await pilot.pause()
             self.assertLessEqual(message.region.width, 132)
             self.assertGreater(message.region.x, 0)
+            table = app.query_one("MarkdownTableContent")
+            cells = list(table.query("MarkdownTableCellContents"))
+            self.assertGreater(cells[2].region.width, 40)
+            self.assertLess(table.region.height, 10)
             self.assertEqual(app.query_one("#composer-row").region.height, 5)
             app.action_quit()
 
