@@ -38,7 +38,7 @@ To try it without a permanent installation:
 uvx --from git+https://github.com/aglingael/claude-credits-cli.git claude-credits
 ```
 
-`claude-credits auth login` lets you enter an existing key or open Claude Console to create one. Key entry is hidden. The key is stored in the system keyring when available (macOS Keychain, Windows Credential Locker, or Linux Secret Service). No plaintext configuration file is written. Use `claude-credits auth status` to check the key source and `claude-credits auth logout` to remove a stored key. If no compatible keyring is available, set `ANTHROPIC_API_KEY`; the first-run prompt can otherwise use a key for the current process only.
+`claude-credits auth login` lets you enter an existing key or open Claude Console to create one. Key entry is hidden. The key is stored in the system keyring when available (macOS Keychain, Windows Credential Locker, or Linux Secret Service). No plaintext configuration file is written. Use `claude-credits auth status` to check the key source and `claude-credits auth logout` to remove a stored key. If no compatible keyring is available, set `ANTHROPIC_API_KEY`; the first-run prompt can otherwise use a key for the current process only. First-run setup happens in the terminal before the full-screen interface opens.
 
 ## Use
 

@@ -860,9 +860,13 @@ def main():
         if args.find:
             find_sessions(args.find)
             return 0
-        if not args.classic and sys.stdin.isatty() and sys.stdout.isatty():
+        interactive_terminal = sys.stdin.isatty() and sys.stdout.isatty()
+        if not args.classic and interactive_terminal:
             from .tui import run
             return run(args)
+        if not args.classic:
+            print("Full-screen mode needs an interactive terminal; using classic mode.",
+                  file=sys.stderr)
         return chat(args)
     except RuntimeError as error:
         print(f"Error: {error}", file=sys.stderr)

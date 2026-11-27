@@ -77,6 +77,22 @@ class TranscriptTests(unittest.TestCase):
         self.assertIn("auth [login|status|logout]", output.getvalue())
         self.assertIn("Save an API key", output.getvalue())
 
+    def test_first_run_explains_when_full_screen_opens(self):
+        with patch.object(auth, "activate", return_value=False), \
+             patch.object(auth.sys, "stdin", SimpleNamespace(isatty=lambda: True)), \
+             patch.object(auth, "prompt_key", return_value=""), \
+             patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertFalse(auth.ensure_interactive())
+        self.assertIn("full-screen interface will open after API key setup", output.getvalue())
+
+    def test_noninteractive_fallback_is_explained(self):
+        with patch.object(core.sys, "argv", ["claude-credits"]), \
+             patch.object(core.sys, "stdin", SimpleNamespace(isatty=lambda: False)), \
+             patch.object(core, "chat", return_value=0), \
+             patch("sys.stderr", new_callable=io.StringIO) as errors:
+            self.assertEqual(core.main(), 0)
+        self.assertIn("needs an interactive terminal", errors.getvalue())
+
     def test_question_answer_numbers_and_free_text(self):
         options = [{"label": "Short"}, {"label": "Detailed"}]
         self.assertEqual(core.parse_question_answer("2", options), "Detailed")

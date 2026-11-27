@@ -65,6 +65,7 @@ def ensure_interactive() -> bool:
     if not sys.stdin.isatty():
         return False
     print("No API key configured.")
+    print("The full-screen interface will open after API key setup.")
     value = prompt_key()
     if not value:
         return False
