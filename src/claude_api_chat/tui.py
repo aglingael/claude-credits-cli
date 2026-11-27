@@ -33,6 +33,12 @@ class Composer(TextArea):
     class Submitted(Message):
         pass
 
+    class Previous(Message):
+        pass
+
+    class Next(Message):
+        pass
+
     def _on_key(self, event: events.Key) -> None:
         if event.key == "enter":
             self.post_message(self.Submitted())
@@ -40,6 +46,14 @@ class Composer(TextArea):
             event.stop()
         elif event.key in ("shift+enter", "ctrl+o", "alt+enter"):
             self.insert("\n")
+            event.prevent_default()
+            event.stop()
+        elif event.key == "up" and "\n" not in self.text:
+            self.post_message(self.Previous())
+            event.prevent_default()
+            event.stop()
+        elif event.key == "down" and self.app.history_index is not None:
+            self.post_message(self.Next())
             event.prevent_default()
             event.stop()
 
@@ -150,6 +164,79 @@ class SessionPicker(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class ApprovalScreen(ModalScreen[bool]):
+    CSS = """
+    ApprovalScreen { align: center middle; }
+    #approval { width: 80%; max-height: 80%; border: round $warning;
+                background: $surface; padding: 1 2; }
+    #approval-detail { height: auto; max-height: 12; overflow-y: auto; }
+    #approval-buttons { height: 3; margin-top: 1; }
+    """
+
+    def __init__(self, tool: str, tool_input: dict) -> None:
+        super().__init__()
+        self.tool = tool
+        self.tool_input = tool_input
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="approval"):
+            yield Label(f"Autoriser Claude à utiliser {self.tool} ?")
+            yield Static(json.dumps(self.tool_input, ensure_ascii=False, indent=2), id="approval-detail")
+            with Horizontal(id="approval-buttons"):
+                yield Button("Autoriser une fois", id="allow", variant="success")
+                yield Button("Refuser", id="deny", variant="error")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "allow")
+
+    def key_escape(self) -> None:
+        self.dismiss(False)
+
+
+class QuestionScreen(ModalScreen[str | None]):
+    CSS = """
+    QuestionScreen { align: center middle; }
+    #question-card { width: 80%; max-height: 80%; border: round $accent;
+                     background: $surface; padding: 1 2; }
+    #question-options { height: auto; max-height: 14; overflow-y: auto; }
+    """
+
+    def __init__(self, question: dict) -> None:
+        super().__init__()
+        self.question = question
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="question-card"):
+            yield Label(self.question.get("question", "Question de Claude"))
+            options = self.question.get("options", [])
+            lines = [f"{index}. {option.get('label', '')} — {option.get('description', '')}"
+                     for index, option in enumerate(options, 1)]
+            yield Static("\n".join(lines), id="question-options")
+            yield Input(placeholder="Numéro, numéros séparés par une virgule, ou texte libre", id="answer")
+            yield Button("Répondre", id="answer-button", variant="primary")
+            yield Button("Annuler", id="cancel-question")
+
+    def on_mount(self) -> None:
+        self.query_one("#answer", Input).focus()
+
+    def submit_answer(self) -> None:
+        value = self.query_one("#answer", Input).value.strip()
+        if value:
+            self.dismiss(value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.submit_answer()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel-question":
+            self.dismiss(None)
+        else:
+            self.submit_answer()
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
+
+
 class ClaudeChatApp(App):
     TITLE = "Claude API"
     CSS = """
@@ -185,7 +272,7 @@ class ClaudeChatApp(App):
         self.state = core.ChatState(
             cwd=Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd(),
             model=args.model, effort=args.effort,
-            permission_mode=args.permission_mode or "auto",
+            permission_mode=args.permission_mode or "manual",
             max_budget_usd=args.max_budget_usd,
         )
         self.initial_session = args.resume
@@ -203,6 +290,9 @@ class ClaudeChatApp(App):
         self._started_at = 0.0
         self._streamed = False
         self._tools: dict[str, str] = {}
+        self.prompt_history: list[str] = []
+        self.history_index: int | None = None
+        self.history_draft = ""
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -267,6 +357,27 @@ class ClaudeChatApp(App):
     def on_composer_submitted(self, event: Composer.Submitted) -> None:
         self.action_send()
 
+    def on_composer_previous(self, event: Composer.Previous) -> None:
+        composer = self.query_one("#composer", Composer)
+        if not self.prompt_history:
+            return
+        if self.history_index is None:
+            self.history_draft = composer.text
+            self.history_index = len(self.prompt_history)
+        self.history_index = max(0, self.history_index - 1)
+        composer.load_text(self.prompt_history[self.history_index])
+
+    def on_composer_next(self, event: Composer.Next) -> None:
+        if self.history_index is None:
+            return
+        composer = self.query_one("#composer", Composer)
+        self.history_index += 1
+        if self.history_index == len(self.prompt_history):
+            composer.load_text(self.history_draft)
+            self.history_index = None
+        else:
+            composer.load_text(self.prompt_history[self.history_index])
+
     def copy_selected(self, value: str) -> None:
         if not value:
             return
@@ -287,6 +398,10 @@ class ClaudeChatApp(App):
         prompt = composer.text.strip()
         if not prompt:
             return
+        if not self.prompt_history or self.prompt_history[-1] != prompt:
+            self.prompt_history.append(prompt)
+        self.history_index = None
+        self.history_draft = ""
         composer.clear()
         if "\n" not in prompt and prompt.startswith("/") and self.command(prompt):
             return
@@ -348,7 +463,13 @@ class ClaudeChatApp(App):
             self.state.session_id = event["session_id"]
             self.update_status()
         kind = event.get("type")
-        if kind == "stream_event":
+        if kind == "permission_request":
+            if event.get("tool") == "AskUserQuestion":
+                self.ask_questions(process, event)
+            else:
+                self.push_screen(ApprovalScreen(event.get("tool", "outil"), event.get("input") or {}),
+                                 lambda allowed: self.answer_permission(process, event["request_id"], allowed))
+        elif kind == "stream_event":
             delta = event.get("event", {}).get("delta", {})
             if delta.get("type") == "text_delta":
                 chunk = delta.get("text", "")
@@ -398,6 +519,39 @@ class ClaudeChatApp(App):
             self.busy = False
             self.update_status()
             self.query_one("#composer", TextArea).focus()
+
+    def ask_questions(self, process: subprocess.Popen, event: dict, index: int = 0,
+                      answers: dict | None = None) -> None:
+        questions = (event.get("input") or {}).get("questions", [])
+        answers = {} if answers is None else answers
+        if index >= len(questions):
+            self.answer_permission(process, event["request_id"], bool(questions), answers)
+            return
+        question = questions[index]
+
+        def chosen(value: str | None) -> None:
+            if value is None:
+                self.answer_permission(process, event["request_id"], False)
+                return
+            answers[question["question"]] = core.parse_question_answer(value, question.get("options", []))
+            self.ask_questions(process, event, index + 1, answers)
+
+        self.push_screen(QuestionScreen(question), chosen)
+
+    def answer_permission(self, process: subprocess.Popen, request_id: int, allowed: bool,
+                          answers: dict | None = None) -> None:
+        if process is not self.state.process or process.poll() is not None:
+            return
+        response = {"type": "permission_response", "request_id": request_id, "allow": allowed}
+        if answers is not None:
+            response["answers"] = answers
+        try:
+            process.stdin.write(json.dumps(response) + "\n")
+            process.stdin.flush()
+            self.add_note("✓ Réponse transmise" if answers is not None else
+                          ("✓ Action autorisée" if allowed else "✗ Action refusée"))
+        except (BrokenPipeError, OSError, AttributeError):
+            self.finish_error("Impossible de répondre à la demande d'autorisation.")
 
     def process_ended(self, process: subprocess.Popen) -> None:
         if process is self.state.process and self.busy:

@@ -1,6 +1,7 @@
 import json
 import asyncio
 from pathlib import Path
+import io
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from unittest.mock import patch
 from textual import events
 from claude_api_chat import core
 from claude_api_chat import auth
+from claude_api_chat import agent_worker
 from claude_api_chat.agent_worker import serialize
 from claude_api_chat.tui import ClaudeChatApp, history
 from claude_agent_sdk.types import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
@@ -62,6 +64,12 @@ class TranscriptTests(unittest.TestCase):
                 self.assertEqual(auth.source(), ("test-key", "variable d'environnement"))
                 get_password.assert_not_called()
 
+    def test_question_answer_numbers_and_free_text(self):
+        options = [{"label": "Court"}, {"label": "Détaillé"}]
+        self.assertEqual(core.parse_question_answer("2", options), "Détaillé")
+        self.assertEqual(core.parse_question_answer("1, 2", options), ["Court", "Détaillé"])
+        self.assertEqual(core.parse_question_answer("autre réponse", options), "autre réponse")
+
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
     async def test_multiline_submit_and_clipboard(self):
@@ -81,6 +89,102 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             with patch("claude_api_chat.tui.shutil.which", return_value=None):
                 app.copy_selected("texte sélectionné")
             self.assertEqual(app.clipboard, "texte sélectionné")
+            app.action_quit()
+
+    async def test_prompt_history_keeps_draft(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(90, 28)) as pilot:
+            await pilot.pause()
+            composer = app.query_one("#composer")
+            composer.insert("/help")
+            await pilot.press("enter")
+            await pilot.pause()
+            composer.insert("brouillon")
+            await pilot.press("up")
+            await pilot.pause()
+            self.assertEqual(composer.text, "/help")
+            await pilot.press("down")
+            await pilot.pause()
+            self.assertEqual(composer.text, "brouillon")
+            app.action_quit()
+
+    async def test_worker_permission_roundtrip_without_api(self):
+        events = []
+        clients = []
+
+        class FakeClient:
+            def __init__(self, options):
+                self.options = options
+                clients.append(self)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            async def query(self, prompt):
+                self.prompt = prompt
+
+            async def receive_response(self):
+                decision = await self.options.can_use_tool("Bash", {"command": "pwd"}, None)
+                self.asserted_decision = decision.behavior
+                yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1,
+                                    is_error=False, num_turns=1, session_id="s1",
+                                    result="ok", total_cost_usd=0.01)
+
+        request = '{"message":{"content":"hello"}}\n'
+        approval = '{"type":"permission_response","request_id":1,"allow":true}\n'
+        with patch.object(agent_worker, "ClaudeSDKClient", FakeClient), \
+             patch.object(agent_worker, "emit", events.append), \
+             patch.object(sys, "stdin", io.StringIO(request + approval)):
+            await agent_worker.run(args(cwd=str(Path.cwd()), resume=None,
+                                        permission_mode="manual"))
+        self.assertEqual(clients[0].prompt, "hello")
+        self.assertEqual(clients[0].options.permission_mode, "default")
+        self.assertEqual(clients[0].asserted_decision, "allow")
+        self.assertEqual(events[0]["type"], "permission_request")
+        self.assertEqual(events[1]["total_cost_usd"], 0.01)
+
+    async def test_permission_dialog_sends_choice(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(90, 28)) as pilot:
+            await pilot.pause()
+            process = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+            app.state.process = process
+            app.receive_event(process, {"type": "permission_request", "request_id": 7,
+                                        "tool": "Bash", "input": {"command": "pwd"}})
+            await pilot.pause()
+            try:
+                self.assertIn("pwd", str(app.screen.query_one("#approval-detail").render()))
+                await pilot.click("#allow")
+                await pilot.pause()
+                self.assertEqual(json.loads(process.stdin.getvalue())["allow"], True)
+            finally:
+                app.state.process = None
+            app.action_quit()
+
+    async def test_question_dialog_sends_answer(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(90, 28)) as pilot:
+            await pilot.pause()
+            process = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+            app.state.process = process
+            app.receive_event(process, {"type": "permission_request", "request_id": 8,
+                "tool": "AskUserQuestion", "input": {"questions": [{
+                    "question": "Quel format ?", "options": [
+                        {"label": "Court", "description": "Bref"},
+                        {"label": "Détaillé", "description": "Complet"}]}]}})
+            await pilot.pause()
+            try:
+                app.screen.query_one("#answer").value = "2"
+                await pilot.click("#answer-button")
+                await pilot.pause()
+                response = json.loads(process.stdin.getvalue())
+                self.assertTrue(response["allow"])
+                self.assertEqual(response["answers"], {"Quel format ?": "Détaillé"})
+            finally:
+                app.state.process = None
             app.action_quit()
 
     async def test_two_turns_and_incremental_cost(self):

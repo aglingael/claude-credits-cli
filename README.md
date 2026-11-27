@@ -59,11 +59,22 @@ claude-chat resume
 claude-chat resume ID_DE_SESSION
 ```
 
+L'interface plein écran affiche les réponses Markdown (titres, gras, italique,
+code, listes et tableaux), les appels d'outils et le coût après chaque réponse.
+La conversation défile avec Page précédente/Page suivante ou la souris.
+
 Entrée envoie, Maj+Entrée ajoute une ligne. Si le terminal ne distingue pas
 Maj+Entrée, Ctrl+O ajoute une ligne. Le bouton Envoyer et Ctrl+S fonctionnent
-également. F2 ouvre les sessions, Ctrl+C interrompt une réponse et Ctrl+Q quitte.
+également. Flèche haut rappelle les messages saisis, flèche bas revient au
+brouillon. F2 ouvre les sessions, Ctrl+C interrompt une réponse et Ctrl+Q quitte.
 Le sélecteur de sessions parcourt tous les projets et leurs worktrees ; un bouton
 permet de limiter la liste au projet courant et à ses worktrees.
+
+Le mode `manual` est activé au démarrage : les actions qui demandent une
+autorisation ouvrent une fenêtre de confirmation, et les questions de Claude
+ouvrent un formulaire de réponse. `/mode acceptEdits`, `/mode auto`,
+`/mode dontAsk` et `/mode plan` permettent de changer de comportement.
+`--classic` utilise l'affichage simple dans le terminal courant.
 
 Une sélection du texte affiché avec la souris est copiée au presse-papiers.
 Sur macOS, la copie utilise aussi `pbcopy`.

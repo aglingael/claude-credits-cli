@@ -637,6 +637,18 @@ def tool_summary(block):
     return ""
 
 
+def parse_question_answer(response: str, options: list[dict]) -> str | list[str]:
+    """Convertit un ou plusieurs numéros en libellés ; conserve le texte libre."""
+    try:
+        indices = [int(part.strip()) - 1 for part in response.split(",")]
+    except ValueError:
+        return response
+    labels = [options[index]["label"] for index in indices if 0 <= index < len(options)]
+    if not labels:
+        return response
+    return labels[0] if len(labels) == 1 else labels
+
+
 def chat(args):
     from .auth import ensure_interactive
     if not ensure_interactive():
@@ -644,7 +656,7 @@ def chat(args):
 
     state = ChatState(
         cwd=Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd(),
-        model=args.model, effort=args.effort, permission_mode=args.permission_mode or "auto",
+        model=args.model, effort=args.effort, permission_mode=args.permission_mode or "manual",
         max_budget_usd=args.max_budget_usd,
         starting_balance_usd=args.starting_balance_usd,
     )
@@ -717,7 +729,38 @@ def chat(args):
                 if event.get("session_id"):
                     state.session_id = event["session_id"]
                 kind = event.get("type")
-                if kind == "stream_event":
+                if kind == "permission_request":
+                    indicator.stop()
+                    renderer.finish()
+                    tool_input = event.get("input") or {}
+                    answers = {}
+                    if event.get("tool") == "AskUserQuestion":
+                        try:
+                            for question in tool_input.get("questions", []):
+                                print(colored("\n" + question.get("question", "Question"), "1;33"))
+                                options = question.get("options", [])
+                                for index, option in enumerate(options, 1):
+                                    print(f"  {index}. {option.get('label', '')} — {option.get('description', '')}")
+                                print("Numéro(s) séparé(s) par une virgule, ou texte libre.")
+                                answers[question["question"]] = parse_question_answer(
+                                    input("Réponse : ").strip(), options)
+                        except (EOFError, KeyboardInterrupt):
+                            answers.clear()
+                            print()
+                        allowed = bool(answers)
+                    else:
+                        print(colored(f"\nAutoriser {event.get('tool', 'outil')} ?", "1;33"))
+                        print(json.dumps(tool_input, ensure_ascii=False, indent=2))
+                        try:
+                            allowed = input("Autoriser une fois ? [o/N] ").strip().lower() in ("o", "oui", "y", "yes")
+                        except (EOFError, KeyboardInterrupt):
+                            allowed = False
+                            print()
+                    state.process.stdin.write(json.dumps({"type": "permission_response",
+                        "request_id": event.get("request_id"), "allow": allowed,
+                        "answers": answers}, ensure_ascii=False) + "\n")
+                    state.process.stdin.flush()
+                elif kind == "stream_event":
                     delta = event.get("event", {}).get("delta", {})
                     if delta.get("type") == "text_delta":
                         indicator.stop()
@@ -804,7 +847,7 @@ def main():
     parser.add_argument("--model", help="modèle Claude, par exemple sonnet ou opus")
     parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--permission-mode", choices=("manual", "acceptEdits", "auto", "dontAsk", "plan"),
-                        help="mode de permission transmis au CLI Claude (auto par défaut)")
+                        help="mode de permission de l'Agent SDK (manual avec confirmation par défaut)")
     parser.add_argument("--max-budget-usd", type=float, metavar="USD", help="plafond de coût API fixé par Claude Code")
     parser.add_argument("--starting-balance-usd", type=float, metavar="USD",
                         help="montant de départ pour estimer le solde restant dans cet outil")

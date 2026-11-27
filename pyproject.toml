@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "claude-api-chat"
 version = "0.1.0"
-description = "Interface terminal interactive pour Claude Code avec une clé API"
+description = "Interface terminal interactive pour le Claude Agent SDK et les crédits API"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["textual>=8.2,<9", "claude-agent-sdk>=0.2.140,<1", "keyring>=25,<27"]

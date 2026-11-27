@@ -9,7 +9,8 @@ import json
 import os
 import sys
 
-from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient,
+                              PermissionResultAllow, PermissionResultDeny)
 from claude_agent_sdk.types import (AssistantMessage, ResultMessage, StreamEvent,
                                     SystemMessage, TextBlock, ToolResultBlock,
                                     ToolUseBlock, UserMessage)
@@ -50,11 +51,32 @@ def serialize(message) -> dict | None:
 
 
 async def run(args) -> None:
+    next_request_id = 0
+
+    async def can_use_tool(name, tool_input, context):
+        nonlocal next_request_id
+        next_request_id += 1
+        request_id = next_request_id
+        emit({"type": "permission_request", "request_id": request_id,
+              "tool": name, "input": tool_input})
+        while line := await asyncio.to_thread(sys.stdin.readline):
+            try:
+                answer = json.loads(line)
+            except ValueError:
+                continue
+            if answer.get("type") == "permission_response" and answer.get("request_id") == request_id:
+                if answer.get("allow"):
+                    updated = {**tool_input, "answers": answer.get("answers", {})} if name == "AskUserQuestion" else tool_input
+                    return PermissionResultAllow(updated_input=updated)
+                return PermissionResultDeny(message="Refusé par l'utilisateur")
+        return PermissionResultDeny(message="Interface fermée")
+
     options = ClaudeAgentOptions(
         tools={"type": "preset", "preset": "claude_code"},
         system_prompt={"type": "preset", "preset": "claude_code"},
         setting_sources=["user", "project", "local"],
         permission_mode="default" if args.permission_mode == "manual" else args.permission_mode,
+        can_use_tool=can_use_tool,
         resume=args.resume,
         model=args.model,
         effort=args.effort,
@@ -83,7 +105,7 @@ def main() -> int:
     parser.add_argument("--resume")
     parser.add_argument("--model")
     parser.add_argument("--effort")
-    parser.add_argument("--permission-mode", default="auto")
+    parser.add_argument("--permission-mode", default="manual")
     parser.add_argument("--max-budget-usd", type=float)
     args = parser.parse_args()
     try:
