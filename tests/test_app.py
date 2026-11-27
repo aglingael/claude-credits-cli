@@ -1,0 +1,129 @@
+import json
+import asyncio
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+import uuid
+from unittest.mock import patch
+
+from textual import events
+from claude_api_chat import core
+from claude_api_chat import auth
+from claude_api_chat.agent_worker import serialize
+from claude_api_chat.tui import ClaudeChatApp, history
+from claude_agent_sdk.types import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
+
+
+def args(**overrides):
+    values = dict(cwd=None, model=None, effort=None, permission_mode=None,
+                  max_budget_usd=None, resume=None, sessions=False,
+                  starting_balance_usd=None)
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+class TranscriptTests(unittest.TestCase):
+    def test_resume_history_and_cost_baseline(self):
+        with tempfile.TemporaryDirectory() as root:
+            session_id = str(uuid.uuid4())
+            path = Path(root) / "project" / f"{session_id}.jsonl"
+            path.parent.mkdir()
+            rows = [
+                {"type": "user", "message": {"content": "Bonjour"}},
+                {"type": "assistant", "message": {"id": "m1", "content": [
+                    {"type": "tool_use", "name": "Read"}]}},
+                {"type": "assistant", "message": {"id": "m1", "content": [
+                    {"type": "text", "text": "**Salut**"}]}},
+                {"type": "assistant", "message": {"id": "m1", "content": [
+                    {"type": "text", "text": "**Salut**"}]}},
+                {"type": "cost-state", "totalCostUSD": 0.45},
+            ]
+            path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+            with patch.object(core, "PROJECTS", Path(root)):
+                self.assertEqual(history(session_id),
+                                 [("user", "Bonjour"), ("assistant", "**Salut**")])
+                self.assertEqual(core.session_cost_total(session_id), 0.45)
+
+    def test_agent_sdk_events_keep_tool_type_and_cost(self):
+        message = AssistantMessage(content=[TextBlock("Bonjour"), ToolUseBlock(
+            id="tool-1", name="Read", input={"file_path": "a.py"})], model="sonnet")
+        event = serialize(message)
+        self.assertEqual(event["message"]["content"][1]["type"], "tool_use")
+        result = ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1,
+                               is_error=False, num_turns=1, session_id="s1",
+                               result="Bonjour", total_cost_usd=0.012)
+        self.assertEqual(serialize(result)["total_cost_usd"], 0.012)
+
+    def test_environment_key_takes_priority(self):
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test-key"}):
+            with patch("claude_api_chat.auth.keyring.get_password") as get_password:
+                self.assertEqual(auth.source(), ("test-key", "variable d'environnement"))
+                get_password.assert_not_called()
+
+
+class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_multiline_submit_and_clipboard(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(90, 28)) as pilot:
+            await pilot.pause()
+            composer = app.query_one("#composer")
+            composer.insert("ligne 1")
+            await pilot.press("shift+enter")
+            composer.insert("ligne 2")
+            self.assertEqual(composer.text, "ligne 1\nligne 2")
+            composer.clear()
+            composer.insert("/help")
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertEqual(composer.text, "")
+            with patch("claude_api_chat.tui.shutil.which", return_value=None):
+                app.copy_selected("texte sélectionné")
+            self.assertEqual(app.clipboard, "texte sélectionné")
+            app.action_quit()
+
+    async def test_two_turns_and_incremental_cost(self):
+        with tempfile.TemporaryDirectory() as root:
+            worker = Path(root) / "fake_worker.py"
+            worker.write_text('''import json, sys
+for number, line in enumerate(sys.stdin, 1):
+    print(json.dumps({"type": "system", "session_id": "11111111-1111-1111-1111-111111111111"}), flush=True)
+    print(json.dumps({"type": "stream_event", "event": {"delta": {
+        "type": "text_delta", "text": f"**Réponse {number}**"}}}), flush=True)
+    print(json.dumps({"type": "result", "session_id": "11111111-1111-1111-1111-111111111111",
+        "result": f"Réponse {number}", "total_cost_usd": number * 0.0125}), flush=True)
+''', encoding="utf-8")
+            app = ClaudeChatApp(args(cwd=root, starting_balance_usd=5.0))
+            with patch.object(core, "worker_command", return_value=[sys.executable, str(worker)]):
+                async with app.run_test(size=(90, 28)) as pilot:
+                    await pilot.pause()
+                    for number in range(2):
+                        app.query_one("#composer").insert(f"Question {number}")
+                        await pilot.press("enter")
+                        for _ in range(100):
+                            await asyncio.sleep(0.02)
+                            if not app.busy:
+                                break
+                        self.assertFalse(app.busy)
+                    self.assertAlmostEqual(app.tool_spend, 0.025)
+                    self.assertEqual(len(app.query(".assistant-message")), 2)
+                    app.action_quit()
+
+    async def test_mouse_selection_copies_conversation_text(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(90, 28)) as pilot:
+            await pilot.pause()
+            message = app.add_message("assistant", "Selection facile")
+            await pilot.pause()
+            with patch("claude_api_chat.tui.shutil.which", return_value=None):
+                await pilot.mouse_down(message, offset=(2, 0))
+                await pilot._post_mouse_events([events.MouseMove], message, offset=(10, 0))
+                await pilot.mouse_up(message, offset=(10, 0))
+                await pilot.pause()
+            self.assertEqual(app.clipboard, "Selection")
+            app.action_quit()
+
+
+if __name__ == "__main__":
+    unittest.main()

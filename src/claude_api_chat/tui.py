@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""Interface plein écran pour claude_chat.py (Textual)."""
+
+from __future__ import annotations
+
+from collections import deque
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import threading
+import time
+
+from textual import events
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, VerticalScroll
+from textual.message import Message
+from textual.screen import ModalScreen
+from textual.widgets import Button, Footer, Header, Input, Label, Markdown, OptionList, Static, TextArea
+
+from claude_agent_sdk import get_session_info, list_sessions
+
+from . import core
+
+
+class Composer(TextArea):
+    """Entrée envoie ; Maj+Entrée (ou Ctrl+O) insère une ligne."""
+
+    class Submitted(Message):
+        pass
+
+    def _on_key(self, event: events.Key) -> None:
+        if event.key == "enter":
+            self.post_message(self.Submitted())
+            event.prevent_default()
+            event.stop()
+        elif event.key in ("shift+enter", "ctrl+o", "alt+enter"):
+            self.insert("\n")
+            event.prevent_default()
+            event.stop()
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        if self.selected_text:
+            self.app.copy_selected(self.selected_text)
+
+
+def history(session_id: str, limit: int = 500) -> list[tuple[str, str]]:
+    path = core.session_file(session_id)
+    if not path:
+        return []
+    messages: deque[tuple[str, str]] = deque(maxlen=limit)
+    seen: set[str] = set()
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                role = item.get("type")
+                if role not in ("user", "assistant") or item.get("isSidechain"):
+                    continue
+                message = item.get("message") or {}
+                message_id = message.get("id") if role == "assistant" else None
+                content = message.get("content", [])
+                if isinstance(content, str):
+                    text = content
+                elif isinstance(content, list):
+                    text = "\n".join(block.get("text", "") for block in content
+                                     if isinstance(block, dict) and block.get("type") == "text")
+                else:
+                    text = ""
+                if text.strip() and not text.startswith("<local-command"):
+                    if message_id:
+                        if message_id in seen:
+                            continue
+                        seen.add(message_id)
+                    messages.append((role, text))
+    except OSError:
+        return []
+    return list(messages)
+
+
+class SessionPicker(ModalScreen[str | None]):
+    CSS = """
+    SessionPicker { align: center middle; }
+    #picker { width: 85%; height: 80%; border: round $accent; background: $surface; padding: 1 2; }
+    #session-list { height: 1fr; }
+    """
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="picker"):
+            yield Label("Reprendre une session · tous les projets et worktrees · Échap pour fermer")
+            yield Button("Tous les projets", id="scope")
+            yield Input(placeholder="Filtrer par titre ou dossier", id="filter")
+            yield OptionList(id="session-list")
+
+    def on_mount(self) -> None:
+        self.current_only = False
+        self.all_sessions = list_sessions(limit=150, include_worktrees=True)
+        self.project_sessions = None
+        self.refresh_options("")
+        self.query_one("#filter", Input).focus()
+
+    def refresh_options(self, query: str) -> None:
+        options = self.query_one("#session-list", OptionList)
+        options.clear_options()
+        self.sessions = []
+        for session in (self.project_sessions if self.current_only else self.all_sessions):
+            cwd = session.cwd or "?"
+            path = Path(cwd)
+            normalized = cwd.replace("\\", "/")
+            inside_claude_worktree = "/.claude/worktrees/" in normalized
+            project = (normalized.split("/.claude/worktrees/", 1)[0].rsplit("/", 1)[-1]
+                       if inside_claude_worktree else path.name)
+            worktree = "  ·  worktree" if inside_claude_worktree or (path / ".git").is_file() else ""
+            date = datetime.fromtimestamp(session.last_modified / 1000).strftime("%d/%m %H:%M")
+            branch = f"  ·  {session.git_branch}" if session.git_branch else ""
+            summary = " ".join((session.summary or "(sans titre)").split())[:65]
+            label = f"{date}  [{project}] {summary}  ·  {cwd}{branch}{worktree}  ·  {session.session_id[:8]}"
+            searchable = f"{label} {session.session_id}"
+            if query.casefold() in searchable.casefold():
+                self.sessions.append(session)
+                options.add_option(label[:220])
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "scope":
+            self.current_only = not self.current_only
+            event.button.label = "Projet courant + worktrees" if self.current_only else "Tous les projets"
+            if self.current_only and self.project_sessions is None:
+                self.project_sessions = list_sessions(directory=str(self.app.state.cwd),
+                                                      limit=150, include_worktrees=True)
+            self.refresh_options(self.query_one("#filter", Input).value)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.refresh_options(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self.sessions:
+            self.dismiss(self.sessions[0].session_id)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self.sessions[event.option_index].session_id)
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
+
+
+class ClaudeChatApp(App):
+    TITLE = "Claude API"
+    CSS = """
+    Screen { layout: vertical; background: $background; }
+    Header { background: $primary-background; }
+    #status { height: 1; padding: 0 1; color: $text-muted; background: $surface; }
+    #conversation { height: 1fr; scrollbar-size: 1 1; padding: 1 2; }
+    .speaker { width: 100%; height: 1; margin-top: 1; text-style: bold; }
+    .user-label { color: cyan; }
+    .assistant-label { color: $success; }
+    .message { width: 100%; height: auto; padding: 0 1; }
+    .user-message { border-left: thick cyan; background: $surface; }
+    .assistant-message { border-left: thick $success; }
+    .tool { color: $secondary; padding-left: 2; height: auto; }
+    .cost { color: $warning; padding-left: 2; height: auto; }
+    #composer-row { height: 7; border: round $primary; background: $surface; }
+    #composer-row:focus-within { border: round $accent; }
+    #composer { width: 1fr; height: 100%; border: none; background: $surface; }
+    #send { width: 12; height: 3; margin: 1; }
+    #hint { height: 1; padding: 0 1; color: $text-muted; }
+    """
+    BINDINGS = [
+        Binding("ctrl+s", "send", "Envoyer", show=False, priority=True),
+        Binding("ctrl+c", "cancel", "Interrompre", priority=True),
+        Binding("ctrl+q", "quit", "Quitter", priority=True),
+        Binding("f2", "sessions", "Sessions"),
+        Binding("pageup", "older", "Remonter"),
+        Binding("pagedown", "newer", "Descendre"),
+    ]
+
+    def __init__(self, args) -> None:
+        super().__init__()
+        self.state = core.ChatState(
+            cwd=Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd(),
+            model=args.model, effort=args.effort,
+            permission_mode=args.permission_mode or "auto",
+            max_budget_usd=args.max_budget_usd,
+        )
+        self.initial_session = args.resume
+        self.pick_at_start = args.sessions
+        self.starting_balance = args.starting_balance_usd
+        self.tool_spend = 0.0
+        self.previous_process_total: float | None = None
+        self.current_process_has_results = False
+        self.busy = False
+        self.current_reply: Markdown | None = None
+        self.reply_text = ""
+        self.last_response = ""
+        self._reader: threading.Thread | None = None
+        self._generation = 0
+        self._started_at = 0.0
+        self._streamed = False
+        self._tools: dict[str, str] = {}
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(id="status")
+        yield VerticalScroll(id="conversation")
+        with Horizontal(id="composer-row"):
+            yield Composer(placeholder="Écris ici · Entrée pour envoyer · Maj+Entrée pour une nouvelle ligne",
+                           id="composer", soft_wrap=True)
+            yield Button("Envoyer", id="send", variant="primary")
+        yield Static("Entrée envoyer · Maj+Entrée ligne (Ctrl+O si indisponible) · F2 sessions · Ctrl+Q quitter", id="hint")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.update_status()
+        self.query_one("#composer", TextArea).focus()
+        if self.initial_session:
+            self.open_session(self.initial_session)
+        elif self.pick_at_start:
+            self.action_sessions()
+        else:
+            self.add_note("Conversation prête. Les commandes du shell restent derrière cette interface.")
+            if self.starting_balance is None:
+                self.add_note("Solde réel : https://platform.claude.com/settings/billing · /balance USD pour une estimation locale")
+
+    def update_status(self) -> None:
+        session = (self.state.session_id or "nouvelle")[:8]
+        model = self.state.model or "défaut"
+        balance = (f"solde estimé ${self.starting_balance - self.tool_spend:.4f}"
+                   if self.starting_balance is not None else "solde réel : Console ↗")
+        self.query_one("#status", Static).update(
+            f"{self.state.cwd}  ·  {model}  ·  {self.state.permission_mode}  ·  "
+            f"session {session}  ·  dépensé ici ${self.tool_spend:.4f}  ·  {balance}")
+
+    def add_note(self, value: str, style: str = "tool") -> None:
+        self.query_one("#conversation", VerticalScroll).mount(Static(value, classes=style))
+        self.scroll_if_following()
+
+    def add_message(self, role: str, value: str) -> Markdown:
+        area = self.query_one("#conversation", VerticalScroll)
+        classes = "user" if role == "user" else "assistant"
+        area.mount(Static("Vous" if role == "user" else "Claude", classes=f"speaker {classes}-label"))
+        widget = Markdown(value or " ", classes=f"message {classes}-message")
+        area.mount(widget)
+        self.scroll_if_following()
+        return widget
+
+    def scroll_if_following(self) -> None:
+        area = self.query_one("#conversation", VerticalScroll)
+        if area.is_vertical_scroll_end or area.max_scroll_y == 0:
+            area.scroll_end(animate=False)
+
+    def action_older(self) -> None:
+        self.query_one("#conversation", VerticalScroll).scroll_page_up()
+
+    def action_newer(self) -> None:
+        self.query_one("#conversation", VerticalScroll).scroll_page_down()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "send":
+            self.action_send()
+
+    def on_composer_submitted(self, event: Composer.Submitted) -> None:
+        self.action_send()
+
+    def copy_selected(self, value: str) -> None:
+        if not value:
+            return
+        self.copy_to_clipboard(value)
+        if shutil.which("pbcopy"):
+            subprocess.run(["pbcopy"], input=value, text=True, check=False)
+
+    def on_text_selected(self, event: events.TextSelected) -> None:
+        value = self.screen.get_selected_text()
+        if value:
+            self.copy_selected(value)
+
+    def action_send(self) -> None:
+        if self.busy:
+            self.notify("Réponse en cours. Ctrl+C pour interrompre.", severity="warning")
+            return
+        composer = self.query_one("#composer", TextArea)
+        prompt = composer.text.strip()
+        if not prompt:
+            return
+        composer.clear()
+        if "\n" not in prompt and prompt.startswith("/") and self.command(prompt):
+            return
+        self.add_message("user", prompt)
+        self.current_reply = self.add_message("assistant", "⠋ Réflexion…")
+        self.reply_text = ""
+        self._streamed = False
+        self._tools.clear()
+        self._started_at = time.monotonic()
+        self.busy = True
+        self._generation += 1
+        generation = self._generation
+        if self.state.process is None or self.state.process.poll() is not None:
+            self.start_process(generation)
+        request = {"type": "user", "message": {"role": "user", "content": prompt}}
+        try:
+            self.state.process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+            self.state.process.stdin.flush()
+        except (BrokenPipeError, OSError, AttributeError):
+            self.finish_error("Claude s'est arrêté avant de recevoir le message.")
+
+    def start_process(self, generation: int) -> None:
+        command = core.worker_command(self.state)
+        self.previous_process_total = core.session_cost_total(self.state.session_id) if self.state.session_id else None
+        self.current_process_has_results = False
+        self.state.process = subprocess.Popen(
+            command, cwd=self.state.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1,
+            start_new_session=(os.name == "posix"))
+        process = self.state.process
+        self._reader = threading.Thread(target=self.read_events, args=(process,), daemon=True)
+        self._reader.start()
+        threading.Thread(target=self.read_errors, args=(process,), daemon=True).start()
+
+    def read_events(self, process: subprocess.Popen) -> None:
+        try:
+            for line in process.stdout:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                self.call_from_thread(self.receive_event, process, event)
+            self.call_from_thread(self.process_ended, process)
+        except (RuntimeError, ValueError):
+            pass  # l'interface est déjà fermée
+
+    def read_errors(self, process: subprocess.Popen) -> None:
+        try:
+            for line in process.stderr:
+                if line.strip():
+                    self.call_from_thread(self.add_note, line.strip(), "tool")
+        except (RuntimeError, ValueError):
+            pass
+
+    def receive_event(self, process: subprocess.Popen, event: dict) -> None:
+        if process is not self.state.process:
+            return
+        if event.get("session_id"):
+            self.state.session_id = event["session_id"]
+            self.update_status()
+        kind = event.get("type")
+        if kind == "stream_event":
+            delta = event.get("event", {}).get("delta", {})
+            if delta.get("type") == "text_delta":
+                chunk = delta.get("text", "")
+                self.reply_text += chunk
+                self._streamed = True
+                self.current_reply.update(self.reply_text)
+                self.scroll_if_following()
+        elif kind == "assistant":
+            for block in event.get("message", {}).get("content", []):
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    name = block.get("name", "outil")
+                    if block.get("id"):
+                        self._tools[block["id"]] = name
+                    detail = core.tool_summary(block)
+                    self.add_note(f"⚙ {name}" + (f"  {detail}" if detail else ""))
+        elif kind == "user":
+            for block in event.get("message", {}).get("content", []):
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    name = self._tools.pop(block.get("tool_use_id"), "outil")
+                    self.add_note(f"{'✗' if block.get('is_error') else '✓'} {name} terminé")
+        elif kind == "result":
+            if not self._streamed or event.get("is_error"):
+                text = event.get("result", "")
+                if text:
+                    self.reply_text = text
+                    self.current_reply.update(text)
+            self.last_response = self.reply_text
+            if event.get("is_error"):
+                self.add_note("Erreur Claude", "cost")
+            cost = event.get("total_cost_usd")
+            if isinstance(cost, (int, float)) and cost >= 0:
+                if self.previous_process_total is None:
+                    # Une session reprise sans coût enregistré ne donne pas de base fiable.
+                    delta = cost if not self.initial_session else None
+                else:
+                    delta = cost - self.previous_process_total if cost >= self.previous_process_total else None
+                self.previous_process_total = cost
+                self.current_process_has_results = True
+                if delta is not None:
+                    self.tool_spend += delta
+                    self.add_note(f"◈ Réponse ${delta:.4f}  ·  total dans cet outil ${self.tool_spend:.4f}"
+                                  + (f"  ·  reste estimé ${self.starting_balance - self.tool_spend:.4f}"
+                                     if self.starting_balance is not None else "  ·  solde réel : Console ↗"), "cost")
+                else:
+                    self.add_note(f"◈ Total Claude ${cost:.4f} · coût de ce tour indisponible après reprise", "cost")
+            self.add_note(f"{time.monotonic() - self._started_at:.1f}s  ·  session {self.state.session_id or '?'}")
+            self.busy = False
+            self.update_status()
+            self.query_one("#composer", TextArea).focus()
+
+    def process_ended(self, process: subprocess.Popen) -> None:
+        if process is self.state.process and self.busy:
+            self.finish_error("Claude s'est arrêté avant la fin de la réponse.")
+
+    def finish_error(self, message: str) -> None:
+        self.busy = False
+        self.add_note(message, "cost")
+        self.close_process(force=True)
+
+    def close_process(self, force: bool = False) -> None:
+        process = self.state.process
+        self.state.process = None
+        if process is None:
+            return
+        try:
+            if process.poll() is None:
+                if not force:
+                    try:
+                        process.stdin.close()
+                        process.wait(timeout=1)
+                    except (OSError, subprocess.TimeoutExpired):
+                        force = True
+                if force and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+        finally:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream and not stream.closed:
+                    stream.close()
+
+    def action_cancel(self) -> None:
+        if self.busy:
+            self._generation += 1
+            self.close_process(force=True)
+            self.busy = False
+            self.add_note("Réponse interrompue · la session reprendra au prochain message.")
+        else:
+            self.query_one("#composer", TextArea).clear()
+
+    def action_quit(self) -> None:
+        self.close_process()
+        self.exit()
+
+    def on_unmount(self) -> None:
+        self.close_process(force=True)
+
+    def command(self, prompt: str) -> bool:
+        command, _, value = prompt.partition(" ")
+        value = value.strip()
+        if command == "/help":
+            self.add_note("/sessions · /resume ID · /new · /model NOM · /effort NIVEAU · "
+                          "/mode MODE · /cwd DOSSIER · /cost · /balance USD · /copy · /exit")
+        elif command == "/sessions":
+            self.action_sessions()
+        elif command == "/resume":
+            if value:
+                self.open_session(value)
+            else:
+                self.action_sessions()
+        elif command in ("/new", "/clear"):
+            self.close_process()
+            self.state.session_id = None
+            self.initial_session = None
+            self.query_one("#conversation", VerticalScroll).remove_children()
+            self.add_note("Nouvelle conversation prête.")
+            self.update_status()
+        elif command in ("/model", "/effort", "/mode", "/cwd"):
+            if not value:
+                self.add_note(f"Valeur requise pour {command}.")
+                return True
+            if command == "/effort" and value not in ("low", "medium", "high", "xhigh", "max"):
+                self.add_note("Effort : low, medium, high, xhigh, max")
+                return True
+            if command == "/mode" and value not in ("manual", "acceptEdits", "auto", "dontAsk", "plan"):
+                self.add_note("Mode : manual, acceptEdits, auto, dontAsk, plan")
+                return True
+            if command == "/cwd":
+                path = Path(value).expanduser().resolve()
+                if not path.is_dir():
+                    self.add_note("Dossier introuvable.")
+                    return True
+            self.close_process()
+            if command == "/model": self.state.model = value
+            if command == "/effort": self.state.effort = value
+            if command == "/mode": self.state.permission_mode = value
+            if command == "/cwd":
+                self.state.cwd = path
+                self.state.session_id = None
+                self.initial_session = None
+            self.add_note(f"{command[1:]} : {value}")
+            self.update_status()
+        elif command == "/cost":
+            self.add_note(f"Dépensé dans cet outil : ${self.tool_spend:.4f} · "
+                          + (f"reste estimé : ${self.starting_balance - self.tool_spend:.4f}"
+                             if self.starting_balance is not None else
+                             "solde réel : https://platform.claude.com/settings/billing"))
+        elif command == "/balance":
+            try:
+                amount = float(value)
+                if amount < 0: raise ValueError
+            except ValueError:
+                self.add_note("Usage : /balance 42.50 (montant de départ en USD)")
+                return True
+            self.starting_balance = amount
+            self.add_note("Solde estimé activé · les autres usages et crédits expirés ne sont pas inclus.")
+            self.update_status()
+        elif command == "/copy":
+            if self.last_response:
+                self.copy_selected(self.last_response)
+                self.add_note("Dernière réponse copiée.")
+            else:
+                self.add_note("Aucune réponse à copier.")
+        elif command == "/exit":
+            self.action_quit()
+        else:
+            return False
+        return True
+
+    def action_sessions(self) -> None:
+        if self.busy:
+            self.notify("Attends la fin de la réponse.")
+            return
+        self.push_screen(SessionPicker(), self.session_chosen)
+
+    def session_chosen(self, session_id: str | None) -> None:
+        if session_id:
+            self.open_session(session_id)
+
+    def open_session(self, session_id: str) -> None:
+        self.close_process()
+        self.state.session_id = session_id
+        self.initial_session = session_id
+        info = get_session_info(session_id)
+        if info and info.cwd and Path(info.cwd).is_dir():
+            self.state.cwd = Path(info.cwd)
+        area = self.query_one("#conversation", VerticalScroll)
+        area.remove_children()
+        previous = history(session_id)
+        if previous:
+            for role, content in previous:
+                self.add_message(role, content)
+            self.add_note(f"{len(previous)} messages précédents chargés · session {session_id}")
+        else:
+            self.add_note(f"Session {session_id} · historique local indisponible")
+        self.update_status()
+        self.query_one("#composer", TextArea).focus()
+
+
+def run(args) -> int:
+    from .auth import ensure_interactive
+    if not ensure_interactive():
+        raise RuntimeError("Clé API absente. Lance `claude-chat auth login` ou définis ANTHROPIC_API_KEY.")
+    app = ClaudeChatApp(args)
+    if not app.state.cwd.is_dir():
+        raise RuntimeError(f"Dossier introuvable : {app.state.cwd}")
+    app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--classic", action="store_true")
+    parser.add_argument("--resume")
+    parser.add_argument("--sessions", action="store_true")
+    parser.add_argument("--cwd")
+    parser.add_argument("--model")
+    parser.add_argument("--effort")
+    parser.add_argument("--permission-mode")
+    parser.add_argument("--max-budget-usd", type=float)
+    parser.add_argument("--starting-balance-usd", type=float)
+    args = parser.parse_args()
+    try:
+        raise SystemExit(run(args))
+    except RuntimeError as error:
+        parser.exit(1, f"Erreur : {error}\n")
