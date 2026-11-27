@@ -20,11 +20,12 @@ from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
-from textual.widgets import Button, Footer, Header, Input, Label, Markdown, OptionList, Static, TextArea
+from textual.widgets import Button, Footer, Header, Input, Label, Link, Markdown, OptionList, Static, TextArea
 
 from claude_agent_sdk import get_session_info, list_sessions
 
 from . import core
+from .auth import BILLING_URL
 
 
 class Composer(TextArea):
@@ -242,7 +243,9 @@ class ClaudeChatApp(App):
     CSS = """
     Screen { layout: vertical; background: $background; }
     Header { background: $primary-background; }
-    #status { height: 1; padding: 0 1; color: $text-muted; background: $surface; }
+    #status-row { height: 1; padding: 0 1; background: $surface; }
+    #status { width: 1fr; height: 1; color: $text-muted; overflow: hidden; }
+    #billing-status { width: auto; height: 1; }
     #conversation { height: 1fr; scrollbar-size: 1 1; padding: 1 2; }
     .speaker { width: 100%; height: 1; margin-top: 1; text-style: bold; }
     .user-label { color: cyan; }
@@ -252,6 +255,9 @@ class ClaudeChatApp(App):
     .assistant-message { border-left: thick $success; }
     .tool { color: $secondary; padding-left: 2; height: auto; }
     .cost { color: $warning; padding-left: 2; height: auto; }
+    .billing-note { height: auto; padding-left: 2; }
+    .billing-note Static { width: auto; height: auto; }
+    .billing-note Link { width: auto; height: auto; }
     #composer-row { height: 7; border: round $primary; background: $surface; }
     #composer-row:focus-within { border: round $accent; }
     #composer { width: 1fr; height: 100%; border: none; background: $surface; }
@@ -296,7 +302,9 @@ class ClaudeChatApp(App):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Static(id="status")
+        with Horizontal(id="status-row"):
+            yield Static(id="status")
+            yield Link("Actual balance: Console ↗", url=BILLING_URL, id="billing-status")
         yield VerticalScroll(id="conversation")
         with Horizontal(id="composer-row"):
             yield Composer(placeholder="Type here · Enter to send · Shift+Enter for a new line",
@@ -315,19 +323,27 @@ class ClaudeChatApp(App):
         else:
             self.add_note("Ready to chat. Previous shell commands remain in your terminal.")
             if self.starting_balance is None:
-                self.add_note("Actual balance: https://platform.claude.com/settings/billing · /balance USD for a local estimate")
+                self.add_billing_note("Use /balance USD for a local estimate")
 
     def update_status(self) -> None:
         session = (self.state.session_id or "new")[:8]
         model = self.state.model or "default"
         balance = (f"estimated balance ${self.starting_balance - self.tool_spend:.4f}"
-                   if self.starting_balance is not None else "actual balance: Console ↗")
+                   if self.starting_balance is not None else "")
         self.query_one("#status", Static).update(
             f"{self.state.cwd}  ·  {model}  ·  {self.state.permission_mode}  ·  "
-            f"session {session}  ·  spent here ${self.tool_spend:.4f}  ·  {balance}")
+            f"session {session}  ·  spent here ${self.tool_spend:.4f}"
+            + (f"  ·  {balance}" if balance else ""))
 
     def add_note(self, value: str, style: str = "tool") -> None:
         self.query_one("#conversation", VerticalScroll).mount(Static(value, classes=style))
+        self.scroll_if_following()
+
+    def add_billing_note(self, prefix: str, style: str = "tool") -> None:
+        row = Horizontal(classes=f"billing-note {style}")
+        self.query_one("#conversation", VerticalScroll).mount(row)
+        row.mount(Static(f"{prefix} · actual balance: "))
+        row.mount(Link("Console ↗", url=BILLING_URL))
         self.scroll_if_following()
 
     def add_message(self, role: str, value: str) -> Markdown:
@@ -510,9 +526,12 @@ class ClaudeChatApp(App):
                 self.current_process_has_results = True
                 if delta is not None:
                     self.tool_spend += delta
-                    self.add_note(f"◈ Response ${delta:.4f}  ·  total in this tool ${self.tool_spend:.4f}"
-                                  + (f"  ·  estimated remaining ${self.starting_balance - self.tool_spend:.4f}"
-                                     if self.starting_balance is not None else "  ·  actual balance: Console ↗"), "cost")
+                    prefix = f"◈ Response ${delta:.4f}  ·  total in this tool ${self.tool_spend:.4f}"
+                    if self.starting_balance is not None:
+                        self.add_note(prefix +
+                                      f"  ·  estimated remaining ${self.starting_balance - self.tool_spend:.4f}", "cost")
+                    else:
+                        self.add_billing_note(prefix, "cost")
                 else:
                     self.add_note(f"◈ Claude total ${cost:.4f} · turn cost unavailable after resuming", "cost")
             self.add_note(f"{time.monotonic() - self._started_at:.1f}s  ·  session {self.state.session_id or '?'}")
@@ -649,10 +668,12 @@ class ClaudeChatApp(App):
             self.add_note(f"{command[1:]}: {value}")
             self.update_status()
         elif command == "/cost":
-            self.add_note(f"Spent in this tool: ${self.tool_spend:.4f} · "
-                          + (f"estimated remaining: ${self.starting_balance - self.tool_spend:.4f}"
-                             if self.starting_balance is not None else
-                             "actual balance: https://platform.claude.com/settings/billing"))
+            prefix = f"Spent in this tool: ${self.tool_spend:.4f}"
+            if self.starting_balance is not None:
+                self.add_note(prefix +
+                              f" · estimated remaining: ${self.starting_balance - self.tool_spend:.4f}")
+            else:
+                self.add_billing_note(prefix)
         elif command == "/balance":
             try:
                 amount = float(value)

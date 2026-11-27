@@ -121,6 +121,17 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.clipboard, "selected text")
             app.action_quit()
 
+    async def test_balance_link_opens_console_billing(self):
+        app = ClaudeChatApp(args())
+        with patch.object(app, "open_url") as open_url:
+            async with app.run_test(size=(100, 28)) as pilot:
+                await pilot.pause()
+                await pilot.click("#billing-status")
+                await pilot.click(".billing-note Link")
+                self.assertEqual(open_url.call_count, 2)
+                open_url.assert_called_with(auth.BILLING_URL)
+                app.action_quit()
+
     async def test_prompt_history_keeps_draft(self):
         app = ClaudeChatApp(args())
         async with app.run_test(size=(90, 28)) as pilot:

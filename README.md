@@ -63,7 +63,7 @@ The session picker searches across projects and worktrees, with an option to lim
 
 Selecting conversation text with the mouse copies it to the clipboard. On macOS, the tool also uses `pbcopy`.
 
-Any displayed remaining balance is a **local estimate** based on an amount you provide. Check the actual balance in [Claude Console billing](https://platform.claude.com/settings/billing).
+Any displayed remaining balance is a **local estimate** based on an amount you provide. The “Actual balance: Console ↗” link in the full-screen interface opens [Claude Console billing](https://platform.claude.com/settings/billing).
 
 ## Development
 
