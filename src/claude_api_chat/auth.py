@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import os
 import sys
+import webbrowser
 
 import keyring
 from keyring.errors import KeyringError, PasswordDeleteError
@@ -13,6 +14,27 @@ from keyring.errors import KeyringError, PasswordDeleteError
 SERVICE = "claude-credits-cli"
 LEGACY_SERVICE = "claude-api-chat"
 ACCOUNT = "anthropic-api-key"
+KEYS_URL = "https://platform.claude.com/settings/keys"
+BILLING_URL = "https://platform.claude.com/settings/billing"
+
+
+def prompt_key() -> str:
+    """Guide vers Console si nécessaire, puis demande la clé sans l'afficher."""
+    print("Authentification par clé API de l'organisation Claude Console liée à tes crédits.")
+    print("  1. J'ai déjà une clé API")
+    print("  2. Ouvrir Claude Console pour créer une clé")
+    try:
+        choice = input("Choix [1] : ").strip()
+    except EOFError:
+        return ""
+    if choice == "2":
+        print(f"Vérifie d'abord les crédits de l'organisation : {BILLING_URL}")
+        print(f"Crée ensuite une clé dans cette organisation : {KEYS_URL}")
+        if not webbrowser.open(KEYS_URL):
+            print("Le navigateur n'a pas pu s'ouvrir ; utilise le lien ci-dessus.")
+    elif choice not in ("", "1"):
+        print("Choix inconnu ; saisie d'une clé existante.")
+    return getpass.getpass("Clé API Anthropic (saisie masquée) : ").strip()
 
 
 def source() -> tuple[str | None, str | None]:
@@ -42,8 +64,8 @@ def ensure_interactive() -> bool:
         return True
     if not sys.stdin.isatty():
         return False
-    print("Aucune clé API configurée. Crée-en une dans https://platform.claude.com/settings/keys")
-    value = getpass.getpass("Clé API Anthropic (saisie masquée) : ").strip()
+    print("Aucune clé API configurée.")
+    value = prompt_key()
     if not value:
         return False
     os.environ["ANTHROPIC_API_KEY"] = value
@@ -64,7 +86,7 @@ def command(arguments: list[str]) -> int:
               "Aucune clé API. Lance `claude-credits auth login` ou définis ANTHROPIC_API_KEY.")
         return 0
     if action == "login":
-        value = getpass.getpass("Clé API Anthropic (saisie masquée) : ").strip()
+        value = prompt_key()
         if not value:
             print("Clé vide ; aucune modification.", file=sys.stderr)
             return 1

@@ -14,6 +14,10 @@ Console liée. L'outil fonctionne aussi avec des crédits API achetés.
 Il reprend les outils de l'Agent SDK, mais son interface ne reproduit pas encore
 toutes les commandes, tous les raccourcis et toutes les intégrations de Claude Code.
 
+La connexion directe à claude.ai n'est pas proposée : elle utilise les limites
+de l'abonnement et non les crédits API inclus. Pour dépenser ces crédits avec
+l'Agent SDK, Anthropic demande une clé API de l'organisation Console liée.
+
 ## Installation
 
 L'Agent SDK est installé automatiquement avec le paquet. Il n'est pas nécessaire
@@ -50,7 +54,9 @@ uvx --from git+https://github.com/aglingael/claude-credits-cli.git claude-credit
 Depuis un clone local : `uv tool install .` ou `pipx install .`.
 L'ancienne commande `claude-chat` reste disponible comme alias.
 
-`claude-credits auth login` demande la clé avec saisie masquée et l'enregistre
+`claude-credits auth login` propose de saisir une clé existante ou d'ouvrir
+Claude Console pour en créer une. Dans les deux cas, la clé est ensuite demandée
+avec saisie masquée et enregistrée
 dans le coffre du système (Trousseau macOS, Credential Locker Windows, ou
 Secret Service si disponible sous Linux). La clé n'est pas inscrite dans un
 fichier de configuration en clair. `claude-credits auth status` vérifie sa

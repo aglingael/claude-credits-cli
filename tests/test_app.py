@@ -64,6 +64,13 @@ class TranscriptTests(unittest.TestCase):
                 self.assertEqual(auth.source(), ("test-key", "variable d'environnement"))
                 get_password.assert_not_called()
 
+    def test_web_guided_key_setup_still_requires_api_key(self):
+        with patch("builtins.input", return_value="2"), \
+             patch("claude_api_chat.auth.webbrowser.open", return_value=True) as open_browser, \
+             patch("claude_api_chat.auth.getpass.getpass", return_value="sk-ant-example"):
+            self.assertEqual(auth.prompt_key(), "sk-ant-example")
+        open_browser.assert_called_once_with(auth.KEYS_URL)
+
     def test_question_answer_numbers_and_free_text(self):
         options = [{"label": "Court"}, {"label": "Détaillé"}]
         self.assertEqual(core.parse_question_answer("2", options), "Détaillé")
