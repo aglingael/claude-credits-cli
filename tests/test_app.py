@@ -10,6 +10,7 @@ import time
 from types import SimpleNamespace
 import unittest
 import uuid
+import warnings
 from unittest.mock import patch
 
 from textual import events
@@ -32,7 +33,8 @@ from claude_api_chat.workspace_views import (FilePanel, TaskPanel, WorkspaceSide
                                               load_saved_tasks, save_task_cache, task_duration,
                                               short_task_description, task_kind)
 from claude_agent_sdk.types import (AssistantMessage, ResultMessage, TaskStartedMessage,
-                                    TaskUpdatedMessage, TextBlock, ToolUseBlock)
+                                    TaskUpdatedMessage, TextBlock, ToolUseBlock,
+                                    CanUseToolShadowedWarning)
 from claude_agent_sdk import SDKSessionInfo
 
 
@@ -1060,6 +1062,31 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0]["commands"][0]["description"], "A project command")
         self.assertEqual(events[1]["type"], "permission_request")
         self.assertEqual(events[2]["total_cost_usd"], 0.01)
+
+    async def test_expected_sdk_permission_advisory_is_not_shown_at_startup(self):
+        class FakeClient:
+            def __init__(self, options):
+                self.options = options
+
+            async def __aenter__(self):
+                warnings.warn("pre-approved presentation tools", CanUseToolShadowedWarning)
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            async def get_server_info(self):
+                return {"commands": []}
+
+        with warnings.catch_warnings(record=True) as caught, \
+             patch.object(agent_worker, "ClaudeSDKClient", FakeClient), \
+             patch.object(agent_worker, "emit"), \
+             patch.object(sys, "stdin", io.StringIO("")):
+            warnings.simplefilter("always", CanUseToolShadowedWarning)
+            await agent_worker.run(args(cwd=str(Path.cwd()), resume=None,
+                                        permission_mode="manual"))
+        self.assertFalse(any(isinstance(item.message, CanUseToolShadowedWarning)
+                             for item in caught))
 
     async def test_worker_receives_background_task_updates_after_result(self):
         events = []

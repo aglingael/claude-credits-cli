@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import warnings
 
 from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient,
                               PermissionResultAllow, PermissionResultDeny)
@@ -17,7 +18,7 @@ from claude_agent_sdk.types import (AssistantMessage, ResultMessage, StreamEvent
                                     ToolUseBlock, UserMessage, PermissionUpdate,
                                     PermissionRuleValue, TaskStartedMessage,
                                     TaskProgressMessage, TaskNotificationMessage,
-                                    TaskUpdatedMessage)
+                                    TaskUpdatedMessage, CanUseToolShadowedWarning)
 
 from .browser_tools import BROWSER_TOOLS, Browser, server as browser_server
 from .interface_tools import server as interface_server
@@ -145,6 +146,9 @@ async def run(args) -> None:
         cwd=args.cwd,
         include_partial_messages=True,
     )
+    # The read-only presentation tools and Skill are deliberately pre-approved.
+    # The SDK's advisory about that choice belongs in diagnostics, not the chat.
+    warnings.filterwarnings("ignore", category=CanUseToolShadowedWarning)
     async with ClaudeSDKClient(options=options) as client:
         server_info = await client.get_server_info() if hasattr(client, "get_server_info") else None
         emit({"type": "command_catalog", "commands": (server_info or {}).get("commands", [])})
