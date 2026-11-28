@@ -1995,6 +1995,41 @@ for number, line in enumerate(prompts, 1):
                     app.state.process = None
                     app.action_quit()
 
+    async def test_command_arguments_have_known_values(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "alpha").mkdir()
+            (Path(root) / "beta").mkdir()
+            sessions = [SDKSessionInfo(session_id=str(uuid.uuid4()), summary="Fix login bug",
+                                       last_modified=0, cwd=root)]
+            app = ClaudeChatApp(args(cwd=root))
+            with patch("claude_api_chat.tui.list_sessions", return_value=sessions):
+                async with app.run_test(size=(120, 30)) as pilot:
+                    await pilot.pause()
+                    composer = app.query_one("#composer")
+                    composer.load_text("/awake o")
+                    await pilot.pause()
+                    self.assertEqual(app.slash_matches, ["/awake on", "/awake off"])
+                    composer.load_text("/resume login")
+                    await pilot.pause()
+                    self.assertEqual(app.slash_matches, ["Fix login bug"])
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    self.assertEqual(composer.text, f"/resume {sessions[0].session_id}")
+                    composer.load_text(f"/cwd {root}/a")
+                    await pilot.pause()
+                    self.assertEqual(app.slash_matches, [f"{root}/alpha/"])
+                    await pilot.press("tab")
+                    await pilot.pause()
+                    self.assertEqual(composer.text, f"/cwd {root}/alpha/")
+                    app.mcp_servers = [{"name": "browser", "status": "ready"}]
+                    composer.load_text("/mcp reconnect b")
+                    await pilot.pause()
+                    self.assertEqual(app.slash_matches, ["/mcp reconnect browser"])
+                    composer.load_text("/mcp ")
+                    await pilot.pause()
+                    self.assertIn("/mcp login", app.slash_matches)
+                    app.action_quit()
+
 
 class FakeWorker:
     """Stand-in for a live worker process."""

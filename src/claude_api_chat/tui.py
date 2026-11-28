@@ -56,7 +56,15 @@ IMAGE_DIR = user_data_path("claude-credits-cli") / "images"
 EFFORT_HELP = {"low": "Fastest answers, minimal thinking", "medium": "Balanced speed and depth",
                "high": "Deep reasoning", "xhigh": "Extended reasoning depth",
                "max": "Maximum reasoning, slowest"}
-VALUE_COMMANDS = ("/model", "/effort", "/mode")
+# Commands whose arguments have suggestions: the menu stays open after them.
+VALUE_COMMANDS = ("/model", "/effort", "/mode", "/awake", "/auth", "/resume", "/fork", "/cwd",
+                  "/mcp", "/skills")
+MCP_SUBCOMMANDS = (("list", "Show connectors and their status"), ("add", "Add a server"),
+                   ("add-json", "Add a server from JSON"), ("remove", "Remove a server"),
+                   ("login", "Authenticate a server"), ("logout", "Sign out of a server"),
+                   ("reconnect", "Reconnect a server"), ("enable", "Enable a server"),
+                   ("disable", "Disable a server"), ("tools", "Describe a server's tools"),
+                   ("get", "Show a server's configuration"))
 SPINNER = "·✢✳✶✻✽✻✶✳✢"
 MODE_BADGES = {"acceptEdits": "⏵⏵ accept edits on", "plan": "⏸ plan mode on",
                "auto": "⏵⏵ auto mode on", "dontAsk": "⏵⏵ don't ask mode on",
@@ -1309,6 +1317,7 @@ class ClaudeChatApp(App):
         self.slash_matches: list[str] = []
         self.slash_choices: list[tuple[str, bool]] = []
         self.file_index: tuple[Path | None, float, list[str]] = (None, 0.0, [])
+        self.session_cache: tuple[float, list[tuple[str, str, str]]] = (-60.0, [])
         self.sdk_commands: set[str] = set()
         self.sdk_descriptions: dict[str, str] = {}
         self.terminal_commands: set[str] = set()
@@ -2181,15 +2190,7 @@ class ClaudeChatApp(App):
             return []
         command, space, value = prompt.partition(" ")
         if space:
-            if command not in VALUE_COMMANDS or " " in value:
-                return []
-            choices = (self.model_choices() if command == "/model" else
-                       self.effort_choices() if command == "/effort" else
-                       [(mode, title, description) for mode, title, description in ModePicker.MODES])
-            return [(f"{command} {choice}", f"{title} · {description}" if description else title,
-                     f"{command} {choice}", False)
-                    for choice, title, description in choices
-                    if choice.casefold().startswith(value.casefold())]
+            return self.argument_suggestions(command, value)
         commands = set(self.COMMAND_HELP) | set(self.CLAUDE_HELP) | (self.sdk_commands - {"/artifacts"})
         matches = sorted(
             (command for command in commands
@@ -2207,6 +2208,103 @@ class ClaudeChatApp(App):
             # /model, /effort, and /mode stay open to list their values.
             suggestions.append((command, description, command + " ", command in VALUE_COMMANDS))
         return suggestions
+
+    def argument_suggestions(self, command: str, value: str) -> list[tuple[str, str, str, bool]]:
+        """Known values for a command's arguments, like Claude Code's completions."""
+        def options(choices, prefix: str = "") -> list[tuple[str, str, str, bool]]:
+            # choices: (value, title, description); filtered by what was typed.
+            typed = value[len(prefix):]
+            return [(f"{command} {prefix}{choice}", f"{title} · {description}" if description else title,
+                     f"{command} {prefix}{choice}", False)
+                    for choice, title, description in choices
+                    if choice.casefold().startswith(typed.casefold())
+                    or typed and typed.casefold() in title.casefold()]
+
+        words = value.split(" ")
+        if command == "/model" and len(words) == 1:
+            return options(self.model_choices())
+        if command == "/effort" and len(words) == 1:
+            return options(self.effort_choices())
+        if command == "/mode" and len(words) == 1:
+            return options(ModePicker.MODES)
+        if command == "/awake" and len(words) == 1:
+            return options([("on", "on", "Prevent idle sleep while Claude works"),
+                            ("off", "off", "Allow idle sleep"), ("status", "status", "Show the setting")])
+        if command == "/auth" and len(words) == 1:
+            return options([("status", "status", "Where the API key comes from"),
+                            ("login", "login", "Save or replace the API key"),
+                            ("logout", "logout", "Remove the saved key")])
+        if command in ("/resume", "/fork") and len(words) == 1:
+            # Show titles, insert IDs.
+            return [(title, description, f"{command} {session_id}", False)
+                    for session_id, title, description in self.session_choices()
+                    if not value or session_id.startswith(value)
+                    or value.casefold() in f"{title} {description}".casefold()]
+        if command == "/cwd" and len(words) == 1:
+            return self.directory_suggestions(command, value)
+        if command == "/mcp":
+            servers = [(item.get("name", ""), item.get("name", ""), item.get("status", ""))
+                       for item in self.mcp_servers if item.get("name")]
+            if len(words) == 1:
+                return options([(name, name, description) for name, description in MCP_SUBCOMMANDS])
+            if len(words) == 2 and words[0] in {"reconnect", "enable", "disable", "tools", "remove",
+                                                "login", "logout", "get"}:
+                return options(servers, words[0] + " ")
+        if command == "/skills":
+            if len(words) == 1:
+                return options([("list", "list", "Browse installed skills"),
+                                ("install", "install", "Install from a folder or Git URL"),
+                                ("remove", "remove", "Remove an installed skill")])
+            if len(words) == 2 and words[0] == "remove":
+                from .skills import list_skills
+                return options([(name, name, f"{scope} · {description}")
+                                for name, scope, description, _ in list_skills(self.state.cwd)], "remove ")
+        return []
+
+    def session_choices(self) -> list[tuple[str, str, str]]:
+        """Recent sessions for /resume and /fork, cached briefly (it reads disk)."""
+        cached_at, choices = self.session_cache
+        if time.monotonic() - cached_at > 30:
+            try:
+                sessions = list_sessions(limit=40, include_worktrees=True)
+            except (OSError, ValueError, RuntimeError):
+                sessions = []
+            choices = []
+            for session in sessions:
+                title = " ".join((getattr(session, "custom_title", None) or session.summary
+                                  or "(untitled)").split())[:48]
+                when = datetime.fromtimestamp(session.last_modified / 1000).strftime("%d %b %H:%M")
+                choices.append((session.session_id, title,
+                                f"{when} · {Path(session.cwd or '?').name}"))
+            self.session_cache = (time.monotonic(), choices)
+        return choices
+
+    def directory_suggestions(self, command: str, value: str) -> list[tuple[str, str, str, bool]]:
+        """Folders for /cwd: recent projects first, then the typed path's subfolders."""
+        if not value:
+            seen, results = set(), []
+            try:
+                recent = list_sessions(limit=60, include_worktrees=False)
+            except (OSError, ValueError, RuntimeError):
+                recent = []
+            for session in recent:
+                cwd = session.cwd
+                if cwd and cwd not in seen and Path(cwd).is_dir():
+                    seen.add(cwd)
+                    shown = core.display_path(cwd)
+                    results.append((shown, "recent project", f"{command} {shown}", False))
+            return results[:15] + [("~/", "home folder", f"{command} ~/", True)]
+        base = Path(value).expanduser()
+        parent, stem = (base, "") if value.endswith(("/", os.sep)) else (base.parent, base.name)
+        try:
+            folders = sorted(child for child in parent.iterdir()
+                             if child.is_dir() and child.name.casefold().startswith(stem.casefold())
+                             and (stem.startswith(".") or not child.name.startswith(".")))[:40]
+        except OSError:
+            return []
+        typed_parent = value[:len(value) - len(stem)]
+        return [(typed_parent + folder.name + "/", "folder", f"{command} {typed_parent}{folder.name}/", True)
+                for folder in folders]
 
     def project_files(self) -> list[str]:
         """Project files and folders for @ mentions, refreshed every 30 seconds."""
