@@ -994,7 +994,13 @@ class ClaudeChatApp(App):
         self.query_one("#workspace-sidebar", WorkspaceSidebar).show_mode("tasks")
 
     def action_files(self) -> None:
-        self.query_one("#workspace-sidebar", WorkspaceSidebar).show_mode("files")
+        sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
+        if sidebar.mode == "files" and sidebar.has_class("visible"):
+            sidebar.hide()
+        else:
+            sidebar.set_root(self.state.cwd)
+            sidebar.clear_link()
+            sidebar.show_mode("files", toggle=False)
 
     def open_project_file(self, path: Path) -> None:
         root = self.state.cwd if path.resolve().is_relative_to(self.state.cwd.resolve()) else path.parent

@@ -157,13 +157,18 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             async with app.run_test(size=(110, 34)) as pilot:
                 message = app.add_message("assistant", "See [sample](src/sample.py#L1).")
                 await pilot.pause()
-                message.post_message(Markdown.LinkClicked(message, "src/sample.py#L1"))
-                await pilot.pause(0.1)
+                await app.on_markdown_link_clicked(
+                    Markdown.LinkClicked(message, "src/sample.py#L1"))
+                await pilot.pause()
                 sidebar = app.query_one("#workspace-sidebar", WorkspaceSidebar)
                 self.assertTrue(sidebar.has_class("visible"))
                 self.assertEqual(sidebar.mode, "files")
-                self.assertEqual(sidebar.query_one("#workspace-file-tree").cursor_node.data.path,
-                                 path.resolve())
+                self.assertEqual(sidebar.root_path, folder.resolve())
+                self.assertEqual(sidebar.linked_file, path.resolve())
+                await pilot.click("#workspace-preview-link")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, FilePanel)
+                self.assertEqual(app.screen.selected_path, path.resolve())
                 app.action_quit()
 
     async def test_tasks_and_files_panels(self):

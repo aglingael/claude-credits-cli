@@ -281,6 +281,9 @@ class WorkspaceSidebar(Vertical):
         background: #704b3e; color: #fff4eb;
     }
     #workspace-note { height: 3; color: #a99e96; }
+    #workspace-linked { display: none; height: 2; color: #d9a28c; overflow: hidden; }
+    #workspace-link-actions { display: none; height: 3; }
+    #workspace-link-actions Button { width: 1fr; margin-right: 1; }
     #workspace-actions { height: 3; }
     #workspace-actions Button { width: 1fr; margin-right: 1; }
     """
@@ -291,6 +294,7 @@ class WorkspaceSidebar(Vertical):
         self.tasks = tasks
         self.mode: str | None = None
         self.ids: list[str] = []
+        self.linked_file: Path | None = None
 
     def compose(self) -> ComposeResult:
         yield Label("Workspace", id="workspace-heading")
@@ -300,6 +304,11 @@ class WorkspaceSidebar(Vertical):
         yield OptionList(id="workspace-task-list")
         yield ProjectTree(self.root_path, id="workspace-file-tree")
         yield Static(id="workspace-note")
+        yield Static(id="workspace-linked")
+        with Horizontal(id="workspace-link-actions"):
+            yield Button("Preview", id="workspace-preview-link")
+            yield Button("Open", id="workspace-open-link")
+            yield Button("Reveal", id="workspace-reveal-link")
         with Horizontal(id="workspace-actions"):
             yield Button("Expand", id="workspace-expand")
             yield Button("Hide", id="workspace-hide")
@@ -329,22 +338,23 @@ class WorkspaceSidebar(Vertical):
     async def reveal_file(self, path: Path) -> None:
         """Expand the tree to a linked file and let the user choose how to open it."""
         path = path.resolve()
-        root = self.root_path if path.is_relative_to(self.root_path) else path.parent
+        self.linked_file = path
+        root = path.parent
         if root != self.root_path:
             self.set_root(root)
         self.show_mode("files", toggle=False)
+        self.query_one("#workspace-linked", Static).update(f"Linked file: {path.name}")
+        self.query_one("#workspace-linked", Static).display = True
+        self.query_one("#workspace-link-actions", Horizontal).display = True
         tree = self.query_one("#workspace-file-tree", ProjectTree)
         await tree.reload()
         node = tree.root
-        for part in path.relative_to(root).parts:
-            await tree.reload_node(node)
-            node.expand()
-            child = next((item for item in node.children if item.data and
-                          item.data.path.name == part), None)
-            if child is None:
-                self.query_one("#workspace-note", Static).update(str(path))
-                return
-            node = child
+        child = next((item for item in node.children if item.data and
+                      item.data.path == path), None)
+        if child is None:
+            self.query_one("#workspace-note", Static).update(str(path))
+            return
+        node = child
         tree.select_node(node)
         tree.move_cursor(node)
         tree.scroll_to_node(node, animate=False)
@@ -354,6 +364,11 @@ class WorkspaceSidebar(Vertical):
     def hide(self) -> None:
         self.remove_class("visible")
         self.app.query_one("#composer").focus()
+
+    def clear_link(self) -> None:
+        self.linked_file = None
+        self.query_one("#workspace-linked", Static).display = False
+        self.query_one("#workspace-link-actions", Horizontal).display = False
 
     def set_root(self, root: Path) -> None:
         root = root.resolve()
@@ -383,7 +398,8 @@ class WorkspaceSidebar(Vertical):
             case "workspace-tasks":
                 self.show_mode("tasks")
             case "workspace-files":
-                self.show_mode("files")
+                if self.mode != "files":
+                    self.app.action_files()
             case "workspace-hide":
                 self.hide()
             case "workspace-expand":
@@ -391,3 +407,9 @@ class WorkspaceSidebar(Vertical):
                     self.app.push_screen(TaskPanel(self.tasks))
                 else:
                     self.app.push_screen(FilePanel(self.root_path))
+            case "workspace-preview-link" if self.linked_file:
+                self.app.open_project_file(self.linked_file)
+            case "workspace-open-link" if self.linked_file:
+                open_external(self.linked_file)
+            case "workspace-reveal-link" if self.linked_file:
+                open_external(self.linked_file, reveal=True)
