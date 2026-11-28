@@ -7,6 +7,7 @@ import asyncio
 from dataclasses import asdict
 import json
 import os
+from pathlib import Path
 import sys
 
 from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient,
@@ -19,6 +20,7 @@ from claude_agent_sdk.types import (AssistantMessage, ResultMessage, StreamEvent
                                     TaskUpdatedMessage)
 
 from .browser_tools import BROWSER_TOOLS, Browser, server as browser_server
+from .interface_tools import server as interface_server
 
 
 def emit(event: dict) -> None:
@@ -106,12 +108,18 @@ async def run(args) -> None:
                                          updated_permissions=permission_updates)
         return PermissionResultDeny(message="Denied by the user" if answer else "Interface closed")
 
+    mcp_servers = {"browser": browser_server(browser)}
+    if getattr(args, "ui_enabled", False):
+        mcp_servers["interface"] = interface_server(Path(args.cwd), emit)
+
     options = ClaudeAgentOptions(
         tools={"type": "preset", "preset": "claude_code"},
         system_prompt={"type": "preset", "preset": "claude_code"},
         setting_sources=["user", "project", "local"],
         skills="all",
-        mcp_servers={"browser": browser_server(browser)},
+        mcp_servers=mcp_servers,
+        allowed_tools=(["mcp__interface__show_file", "mcp__interface__show_panel"]
+                       if getattr(args, "ui_enabled", False) else []),
         permission_mode="default" if args.permission_mode == "manual" else args.permission_mode,
         can_use_tool=can_use_tool,
         resume=args.resume,
@@ -226,6 +234,7 @@ def main() -> int:
     parser.add_argument("--effort")
     parser.add_argument("--permission-mode", default="manual")
     parser.add_argument("--max-budget-usd", type=float)
+    parser.add_argument("--ui-enabled", action="store_true")
     args = parser.parse_args()
     try:
         asyncio.run(run(args))

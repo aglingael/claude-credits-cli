@@ -13,6 +13,7 @@ from typing import Iterable
 from pygments.lexers import get_lexer_for_filename
 from pygments.util import ClassNotFound
 from rich.syntax import Syntax
+from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -21,10 +22,30 @@ from textual.widgets import Button, DirectoryTree, Label, Markdown, OptionList, 
 from textual.widgets.option_list import Option
 
 
-def task_label(task: dict) -> str:
+def task_label(task: dict) -> Text:
     kind = "Agent" if task.get("task_type") == "subagent" else "Task"
     description = " ".join(str(task.get("description") or task.get("summary") or task.get("task_id")).split())
-    return f"{kind:<6} {task.get('status', 'running'):<10} {description[:75]}"
+    status = str(task.get("status", "running"))
+    color = ("#79c99a" if status in {"completed", "success"} else
+             "#e0b875" if status in {"running", "in_progress", "pending"} else "#e58a6b")
+    label = Text()
+    label.append(f"{kind:<6}", style="#d9a28c" if kind == "Agent" else "#b7aaa1")
+    label.append(f" {status:<11}", style=color)
+    label.append(description[:75])
+    return label
+
+
+def compact_task_label(task: dict) -> Text:
+    kind = "Agent" if task.get("task_type") == "subagent" else "Task"
+    status = str(task.get("status", "running"))
+    color = ("#79c99a" if status in {"completed", "success"} else
+             "#e0b875" if status in {"running", "in_progress", "pending"} else "#e58a6b")
+    description = " ".join(str(task.get("description") or task.get("summary") or task.get("task_id")).split())
+    label = Text()
+    label.append("● ", style=color)
+    label.append(f"{kind}  ", style="#d9a28c" if kind == "Agent" else "#b7aaa1")
+    label.append(description[:22])
+    return label
 
 
 def load_saved_tasks(session_path: Path | None) -> dict[str, dict]:
@@ -99,6 +120,9 @@ class TaskPanel(ModalScreen[None]):
         options.clear_options()
         for task_id in self.ids:
             options.add_option(Option(task_label(self.tasks[task_id]), id=task_id))
+        self.query_one("#task-card", Vertical).styles.height = min(
+            35, max(21, len(self.ids) + 19), max(12, self.app.size.height - 2)
+        )
         if self.ids:
             options.highlighted = self.ids.index(selected) if selected in self.ids else 0
         self.update_detail()
@@ -270,22 +294,23 @@ class WorkspaceSidebar(Vertical):
     """Collapsible project navigation beside the conversation."""
 
     DEFAULT_CSS = """
-    WorkspaceSidebar { display: none; width: 42; min-width: 28; height: 1fr;
+    WorkspaceSidebar { display: none; width: 36; min-width: 28; height: 1fr;
                        border-left: solid #6b4c40; background: #242320; padding: 1; }
     WorkspaceSidebar.visible { display: block; }
     #workspace-heading { height: 1; color: #f4eee8; text-style: bold; }
     #workspace-tabs { height: 3; }
-    #workspace-tabs Button { width: 1fr; margin-right: 1; }
-    #workspace-task-list, #workspace-file-tree { height: 1fr; }
+    #workspace-tabs Button { width: 1fr; min-width: 0; margin-right: 1; }
+    #workspace-task-list { height: 6; max-height: 50%; }
+    #workspace-file-tree { height: 1fr; }
     #workspace-task-list > .option-list--option-highlighted {
         background: #704b3e; color: #fff4eb;
     }
-    #workspace-note { height: 3; color: #a99e96; }
+    #workspace-note { height: 5; color: #a99e96; }
     #workspace-linked { display: none; height: 2; color: #d9a28c; overflow: hidden; }
     #workspace-link-actions { display: none; height: 3; }
-    #workspace-link-actions Button { width: 1fr; margin-right: 1; }
+    #workspace-link-actions Button { width: 1fr; min-width: 0; margin-right: 1; }
     #workspace-actions { height: 3; }
-    #workspace-actions Button { width: 1fr; margin-right: 1; }
+    #workspace-actions Button { width: 1fr; min-width: 0; margin-right: 1; }
     """
 
     def __init__(self, root: Path, tasks: dict[str, dict], **kwargs) -> None:
@@ -331,8 +356,11 @@ class WorkspaceSidebar(Vertical):
         self.query_one("#workspace-heading", Label).update(
             "Background tasks & agents" if mode == "tasks" else "Project files")
         self.query_one("#workspace-note", Static).update(
-            "Select a task for details." if mode == "tasks" else
+            ("Select a task for details." if self.tasks else
+             "No tasks yet. Claude's background work will appear here.") if mode == "tasks" else
             "Select a file for a larger preview.")
+        if mode == "tasks":
+            self.update_task_note()
         (tasks if mode == "tasks" else files).focus()
 
     async def reveal_file(self, path: Path) -> None:
@@ -384,7 +412,28 @@ class WorkspaceSidebar(Vertical):
             self.tasks[key].get("status") in {"completed", "failed", "stopped", "killed"}, key))
         options.clear_options()
         for task_id in self.ids:
-            options.add_option(Option(task_label(self.tasks[task_id]), id=task_id))
+            options.add_option(Option(compact_task_label(self.tasks[task_id]), id=task_id))
+        if self.ids:
+            options.highlighted = 0
+        options.styles.height = min(14, max(5, len(self.ids) + 3))
+        if self.mode == "tasks":
+            self.update_task_note()
+
+    def update_task_note(self) -> None:
+        index = self.query_one("#workspace-task-list", OptionList).highlighted
+        if index is None or not 0 <= index < len(self.ids):
+            self.query_one("#workspace-note", Static).update(
+                "No tasks yet. Claude's background work will appear here.")
+            return
+        task = self.tasks[self.ids[index]]
+        description = str(task.get("description") or task.get("summary") or self.ids[index])
+        self.query_one("#workspace-note", Static).update(
+            f"{task.get('status', 'running')}  ·  {description[:38]}\n"
+            f"Last tool: {task.get('last_tool_name') or '—'}\nEnter for details")
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_list.id == "workspace-task-list":
+            self.update_task_note()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_list.id == "workspace-task-list":

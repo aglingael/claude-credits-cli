@@ -466,6 +466,7 @@ def read_prompt():
 @dataclass
 class ChatState:
     cwd: Path
+    ui_enabled: bool = False
     session_id: str | None = None
     model: str | None = None
     effort: str | None = None
@@ -531,6 +532,8 @@ def start_process(state):
 
 def worker_command(state):
     command = [sys.executable, "-m", "claude_api_chat.agent_worker", "--cwd", str(state.cwd)]
+    if state.ui_enabled:
+        command.append("--ui-enabled")
     for flag, value in (
         ("--resume", state.session_id), ("--model", state.model),
         ("--effort", state.effort), ("--permission-mode", state.permission_mode),

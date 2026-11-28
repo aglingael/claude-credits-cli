@@ -35,7 +35,7 @@ from claude_agent_sdk import (fork_session, get_session_info, list_sessions,
 from . import core
 from .auth import BILLING_URL
 from .workspace_views import FilePanel, TaskPanel, WorkspaceSidebar, load_saved_tasks
-from .integration_views import McpPanel, TerminalPanel
+from .integration_views import McpPanel, SkillsPanel, TerminalPanel
 
 
 def shell_command(code: str) -> str:
@@ -77,6 +77,12 @@ class ActionFence(MarkdownFence):
 
 class ChatMarkdown(Markdown):
     BLOCKS = {**Markdown.BLOCKS, "fence": ActionFence, "code_block": ActionFence}
+
+
+class FilePreviewButton(Button):
+    def __init__(self, path: Path) -> None:
+        super().__init__("Preview file")
+        self.path = path
 
 
 def local_link_path(href: str, cwd: Path) -> Path | None:
@@ -402,6 +408,10 @@ class SessionPicker(ModalScreen[str | None]):
                                      middle_ellipsis(location, self.location_width - 3),
                                      style="#d9a28c" if self.is_worktree(cwd) else "#b6aea7")
                 table.add_row(date, title_cell, location_cell, key=session.session_id)
+        # Keep short result sets compact while leaving room to scroll through long ones.
+        self.query_one("#picker", Vertical).styles.height = min(
+            43, max(20, len(self.sessions) + 17), max(12, self.app.size.height - 2)
+        )
         if self.sessions:
             table.move_cursor(row=0)
             self.update_preview(0)
@@ -460,7 +470,7 @@ class SessionPicker(ModalScreen[str | None]):
 class SessionDetails(ModalScreen[str | None]):
     CSS = """
     SessionDetails { align: center middle; background: #10100fcc; }
-    #details-card { width: 82%; max-width: 112; max-height: 78%; border: round #d97757;
+    #details-card { width: 82%; max-width: 112; height: auto; max-height: 78%; border: round #d97757;
                     background: #242320; padding: 1 2; }
     #details-text { height: auto; margin: 1 0; }
     #details-actions { height: 3; }
@@ -734,6 +744,9 @@ class ClaudeChatApp(App):
     .assistant-message { background: transparent; }
     .message { link-color: #d9a28c; link-style: underline; }
     .tool { width: 100%; max-width: 132; color: #a99e96; padding-left: 1; height: auto; }
+    .tool-file { width: 100%; max-width: 132; height: 3; padding-left: 1; align: left middle; }
+    .tool-file Static { width: 1fr; color: #a99e96; }
+    .tool-file Button { width: auto; min-width: 15; height: 3; margin-right: 1; }
     .cost { width: 100%; max-width: 132; color: #d4a66a; padding-left: 1; height: auto; }
     .billing-note { width: 100%; max-width: 132; height: auto; padding-left: 1; }
     .billing-note Static { width: auto; height: auto; }
@@ -763,6 +776,7 @@ class ClaudeChatApp(App):
         self.theme = self.THEME.name
         self.state = core.ChatState(
             cwd=Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd(),
+            ui_enabled=True,
             model=args.model, effort=args.effort,
             permission_mode=args.permission_mode or "manual",
             max_budget_usd=args.max_budget_usd,
@@ -898,6 +912,12 @@ class ClaudeChatApp(App):
         self.query_one("#conversation", VerticalScroll).mount(Static(value, classes=style))
         self.scroll_if_following()
 
+    def add_file_tool_note(self, value: str, path: Path) -> None:
+        row = Horizontal(classes="tool-file")
+        self.query_one("#conversation", VerticalScroll).mount(row)
+        row.mount(Static(value), FilePreviewButton(path))
+        self.scroll_if_following()
+
     def add_billing_note(self, prefix: str, style: str = "tool") -> None:
         row = Horizontal(classes=f"billing-note {style}")
         self.query_one("#conversation", VerticalScroll).mount(row)
@@ -947,7 +967,12 @@ class ClaudeChatApp(App):
         self.query_one("#conversation", VerticalScroll).scroll_page_down()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "send":
+        if isinstance(event.button, FilePreviewButton):
+            if event.button.path.is_file():
+                self.open_project_file(event.button.path)
+            else:
+                self.notify("This file is not available yet.")
+        elif event.button.id == "send":
             self.screen.clear_selection()
             self.action_send()
             self.query_one("#composer", Composer).focus()
@@ -1011,7 +1036,7 @@ class ClaudeChatApp(App):
         elif action == "mcp":
             self.action_mcp()
         elif action == "skills":
-            self.command("/skills")
+            self.action_skills()
         elif action == "terminal":
             self.open_terminal()
         elif action == "refresh-commands":
@@ -1149,19 +1174,11 @@ class ClaudeChatApp(App):
             self.add_note(f"MCP command: {error}", "cost")
 
     def skills_command(self, value: str) -> None:
-        from .skills import install, list_skills, remove
+        from .skills import install, remove
         try:
             parts = shlex.split(value)
             if not parts or parts[0] == "list":
-                found = list_skills(self.state.cwd)
-                lines = ["## Installed skills"]
-                lines.extend(f"- **{name}** ({scope}) — {description}"
-                             for name, scope, description, _ in found)
-                if not found:
-                    lines.append("No skills installed yet.")
-                lines.append("`/skills install SOURCE [--scope project] [--subdir PATH]` · "
-                             "`/skills remove NAME [--scope project]`.")
-                self.add_message("assistant", "\n\n".join(lines))
+                self.action_skills()
                 return
             if parts[0] in {"help", "--help"}:
                 self.add_note("Skills: /skills list · /skills install SOURCE [--scope project] "
@@ -1214,6 +1231,31 @@ class ClaudeChatApp(App):
     def skills_install(self, source: str) -> None:
         self.skills_command("install " + shlex.quote(source))
 
+    def action_skills(self) -> None:
+        from .skills import list_skills
+        self.push_screen(SkillsPanel(list_skills(self.state.cwd)), self.skills_panel_action)
+
+    def skills_panel_action(self, choice: tuple[str, str, str] | None) -> None:
+        if choice is None:
+            return
+        action, name, scope = choice
+        if action == "install":
+            self.push_screen(TextPrompt("Skill directory or Git repository URL"),
+                             lambda source: self.install_skill_from_panel(source, scope) if source else None)
+        elif action == "remove":
+            self.skills_command(f"remove {shlex.quote(name)} --scope {scope}")
+            self.action_skills()
+        elif action == "preview":
+            from .skills import list_skills
+            item = next((item for item in list_skills(self.state.cwd)
+                         if item[0] == name and item[1] == scope), None)
+            if item:
+                self.open_project_file(item[3] / "SKILL.md")
+
+    def install_skill_from_panel(self, source: str, scope: str) -> None:
+        self.skills_command(f"install {shlex.quote(source)} --scope {scope}")
+        self.action_skills()
+
     def open_project_file(self, path: Path) -> None:
         root = self.state.cwd if path.resolve().is_relative_to(self.state.cwd.resolve()) else path.parent
         self.push_screen(FilePanel(root, path))
@@ -1261,7 +1303,7 @@ class ClaudeChatApp(App):
                       ("Session tag updated." if value else "Session tag removed."))
 
     def show_sessions(self, scope: str = "all", purpose: str = "resume", query: str = "") -> None:
-        if self.busy:
+        if self.busy and purpose != "inspect":
             self.notify("Wait for the response to finish.")
             return
         self.push_screen(SessionPicker(scope, purpose, query),
@@ -1505,7 +1547,9 @@ class ClaudeChatApp(App):
             self.state.session_id = event["session_id"]
             self.update_status()
         kind = event.get("type")
-        if kind == "command_catalog":
+        if kind == "ui_action":
+            self.show_agent_requested_view(event)
+        elif kind == "command_catalog":
             self.command_catalog_ready = True
             for item in event.get("commands", []):
                 if isinstance(item, str):
@@ -1594,7 +1638,15 @@ class ClaudeChatApp(App):
                     if block.get("id"):
                         self._tools[block["id"]] = name
                     detail = core.tool_summary(block)
-                    self.add_note(f"⚙ {name}" + (f"  {detail}" if detail else ""))
+                    label = f"⚙ {name}" + (f"  {detail}" if detail else "")
+                    tool_input = block.get("input") or {}
+                    file_name = (tool_input.get("file_path") or tool_input.get("notebook_path")
+                                 if isinstance(tool_input, dict) else None)
+                    if name in {"Read", "Edit", "Write", "NotebookEdit"} and isinstance(file_name, str):
+                        path = Path(file_name).expanduser()
+                        self.add_file_tool_note(label, path if path.is_absolute() else self.state.cwd / path)
+                    else:
+                        self.add_note(label)
         elif kind == "user":
             for block in event.get("message", {}).get("content", []):
                 if isinstance(block, dict) and block.get("type") == "tool_result":
@@ -1636,6 +1688,38 @@ class ClaudeChatApp(App):
             self.busy = False
             self.update_status()
             self.query_one("#composer", TextArea).focus()
+
+    def show_agent_requested_view(self, event: dict) -> None:
+        """Open a view without pausing the worker or waiting for the view to close."""
+        if event.get("action") == "show_file":
+            path = Path(event.get("path", "")).expanduser().resolve()
+            if path.is_file():
+                self.open_project_file(path)
+            else:
+                self.add_note(f"File is no longer available: {path}")
+            return
+        if event.get("action") != "show_panel":
+            return
+        panel = event.get("panel")
+        if panel == "files":
+            self.query_one("#workspace-sidebar", WorkspaceSidebar).show_mode("files", toggle=False)
+        elif panel == "tasks":
+            self.query_one("#workspace-sidebar", WorkspaceSidebar).show_mode("tasks", toggle=False)
+        elif panel == "sessions":
+            scope = event.get("scope", "all")
+            self.show_sessions(scope if scope in {"all", "project", "worktrees"} else "all", "inspect")
+        elif panel == "connectors":
+            self.action_mcp()
+        elif panel == "skills":
+            self.action_skills()
+        elif panel == "terminal":
+            self.open_terminal(str(event.get("command") or ""))
+        elif panel == "actions":
+            self.action_command_menu()
+        elif panel == "permissions":
+            self.push_screen(ModePicker(self.state.permission_mode), self.set_permission_mode)
+        elif panel == "session_details" and self.state.session_id:
+            self.show_session_details(self.state.session_id)
 
     def ask_questions(self, process: subprocess.Popen, event: dict, index: int = 0,
                       answers: dict | None = None) -> None:

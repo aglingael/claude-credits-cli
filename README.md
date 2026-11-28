@@ -59,6 +59,8 @@ The session picker shows compact one-line rows with a separate detail preview. I
 
 F3 or `/tasks` opens a collapsible side panel for background tasks and agents. Select a task for details, to stop it, or to open its output file. F4 or `/files` opens the local project file tree beside the conversation. Select a file for a larger terminal preview: source code and HTML have syntax highlighting, and Markdown is rendered. Open HTML in a browser for its visual rendering; images, PDFs, and other binary files can be opened with the system app or revealed in the file manager. **Expand** opens a full task or file window; **Hide** closes the side panel. `/agents` is an alias for `/tasks`. Files generated in the project appear in the tree. Claude.ai artifacts are hosted remotely and are not listed by `/files`; a regular Claude API key cannot read them. `/artifacts` explains this limitation.
 
+In the full-screen interface, Claude also has presentation tools for opening a file preview or showing the files, tasks, sessions, connectors, skills, terminal, actions, permissions, or session details panel. These tools return immediately: Claude keeps working while the panel is open, and closing it does not stop the response or a background task. A command shown in the terminal panel is **not executed automatically**. File tool activity also includes a **Preview file** button so you can inspect what Claude read or changed. The presentation tools are not loaded in `--classic` mode.
+
 Markdown file links in the conversation are underlined and colored. Select one to show its containing folder in the side tree, with **Preview**, **Open**, and **Reveal** actions for that file. The full preview also offers external opening. Web links open in the browser.
 
 ## Browser and MCP connectors
@@ -86,7 +88,7 @@ In the interactive chat, `/mcp` opens a connector panel with status, tool counts
 
 ## Skills
 
-Claude Code skills in `~/.claude/skills/` and the current project's `.claude/skills/` are available to the Agent SDK. Install a directory containing `SKILL.md`, or clone a Git repository and select a skill subdirectory. Restart the active chat after installing a skill. Use `/skills` or the action menu to see the available user and project skills. The interactive `/skills install SOURCE [--scope project] [--subdir PATH]` and `/skills remove NAME` commands mirror the CLI commands.
+Claude Code skills in `~/.claude/skills/` and the current project's `.claude/skills/` are available to the Agent SDK. Install a directory containing `SKILL.md`, or clone a Git repository and select a skill subdirectory. Restart the active chat after installing a skill. Use `/skills` or the action menu to search user and project skills, preview their `SKILL.md`, and install or remove them. The interactive `/skills install SOURCE [--scope project] [--subdir PATH]` and `/skills remove NAME` commands mirror the CLI commands.
 
 ```bash
 claude-credits skills --help

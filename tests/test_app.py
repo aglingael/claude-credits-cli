@@ -18,11 +18,12 @@ from claude_api_chat import auth
 from claude_api_chat import agent_worker
 from claude_api_chat import mcp_config
 from claude_api_chat import skills
+from claude_api_chat import interface_tools
 from claude_api_chat.browser_tools import Browser, server as browser_server
 from claude_api_chat.agent_worker import serialize
 from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ClaudeChatApp,
                                   SessionDetails, history, local_link_path, shell_command)
-from claude_api_chat.integration_views import McpPanel, TerminalPanel
+from claude_api_chat.integration_views import McpPanel, SkillsPanel, TerminalPanel
 from claude_api_chat.workspace_views import FilePanel, TaskPanel, WorkspaceSidebar, load_saved_tasks
 from claude_agent_sdk.types import (AssistantMessage, ResultMessage, TaskStartedMessage,
                                     TaskUpdatedMessage, TextBlock, ToolUseBlock)
@@ -184,6 +185,73 @@ class TranscriptTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_claude_can_open_views_without_stopping_its_response(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "result.py"
+            path.write_text("print('done')\n")
+            app = ClaudeChatApp(args(cwd=root))
+            self.assertIn("--ui-enabled", core.worker_command(app.state))
+            self.assertNotIn("--ui-enabled", core.worker_command(core.ChatState(cwd=Path(root))))
+            async with app.run_test(size=(100, 35)) as pilot:
+                worker = object()
+                app.state.process = worker
+                app.busy = True
+                app.receive_event(worker, {"type": "ui_action", "action": "show_panel",
+                                           "panel": "tasks"})
+                await pilot.pause()
+                self.assertTrue(app.query_one("#workspace-sidebar", WorkspaceSidebar).has_class("visible"))
+                self.assertIs(app.state.process, worker)
+                self.assertTrue(app.busy)
+                app.receive_event(worker, {"type": "ui_action", "action": "show_file",
+                                           "path": str(path)})
+                await pilot.pause()
+                self.assertIsInstance(app.screen, FilePanel)
+                self.assertEqual(app.screen.selected_path, path.resolve())
+                self.assertIs(app.state.process, worker)
+                self.assertTrue(app.busy)
+                app.receive_event(worker, {"type": "ui_action", "action": "show_panel",
+                                           "panel": "terminal", "command": "echo done"})
+                await pilot.pause()
+                self.assertIsInstance(app.screen, TerminalPanel)
+                self.assertIs(app.state.process, worker)
+                self.assertTrue(app.busy)
+                app.current_reply = app.add_message("assistant", " ")
+                app.receive_event(worker, {"type": "stream_event", "event": {
+                    "delta": {"type": "text_delta", "text": "Still working"}}})
+                self.assertEqual(app.reply_text, "Still working")
+                app.state.process = None
+                app.busy = False
+                app.action_quit()
+
+    async def test_claude_presentation_tools_emit_immediately(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "result.md"
+            path.write_text("# Result\n")
+            events = []
+            with patch.object(interface_tools, "create_sdk_mcp_server",
+                              side_effect=lambda name, tools: tools):
+                available = interface_tools.server(Path(root), events.append)
+            tools = {item.name: item for item in available}
+            result = await tools["show_file"].handler({"path": "result.md"})
+            self.assertFalse(result.get("is_error"))
+            self.assertEqual(events[-1]["path"], str(path.resolve()))
+            result = await tools["show_panel"].handler({"panel": "terminal", "command": "echo ready"})
+            self.assertFalse(result.get("is_error"))
+            self.assertEqual(events[-1]["panel"], "terminal")
+            self.assertEqual(events[-1]["command"], "echo ready")
+
+    async def test_skills_panel_is_interactive(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = ClaudeChatApp(args(cwd=root))
+            with patch.object(skills, "list_skills", return_value=[
+                    ("demo", "project", "Review project files", Path(root) / "demo")]):
+                async with app.run_test(size=(90, 28)) as pilot:
+                    app.command("/skills")
+                    await pilot.pause()
+                    self.assertIsInstance(app.screen, SkillsPanel)
+                    self.assertEqual(app.screen.selected(), ("demo", "project"))
+                    app.action_quit()
+
     async def test_code_block_copy_and_run_actions(self):
         app = ClaudeChatApp(args())
         async with app.run_test(size=(110, 35)) as pilot:

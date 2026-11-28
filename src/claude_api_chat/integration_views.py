@@ -17,6 +17,123 @@ from textual.widgets import Button, Input, Label, OptionList, RichLog, Static, T
 from textual.widgets.option_list import Option
 
 
+class SkillsPanel(ModalScreen[tuple[str, str, str] | None]):
+    """Browse installed skills and choose a management action."""
+
+    CSS = """
+    SkillsPanel { align: center middle; background: #10100fcc; }
+    #skills-card { width: 84%; max-width: 106; height: auto; max-height: 80%;
+                   border: round #d97757; background: #242320; padding: 1 2; }
+    #skills-title { height: 1; color: #f4eee8; text-style: bold; }
+    #skills-subtitle { height: 2; color: #a99e96; }
+    #skills-search { height: 2; margin-top: 1; padding: 0 1; border: none;
+                     border-bottom: solid #6b4c40; background: #34312e; color: #f4eee8; }
+    #skills-search:focus { border-bottom: solid #d97757; background: #3d3834; }
+    #skills-list { height: 8; background: #242320; }
+    #skills-list > .option-list--option-highlighted {
+        background: #704b3e; color: #fff4eb; text-style: bold;
+    }
+    #skills-detail { height: 4; margin: 1 0; color: #c9beb5; }
+    #skills-actions { height: auto; }
+    #skills-actions Button { width: auto; min-width: 12; margin-right: 1; }
+    #skills-footer { height: 1; color: #a99e96; }
+    """
+
+    def __init__(self, skills: list[tuple[str, str, str, Path]]) -> None:
+        super().__init__()
+        self.skills = skills
+        self.matches = skills
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="skills-card"):
+            yield Label("Installed skills", id="skills-title")
+            yield Static("User skills work across projects. Project skills stay with this directory.",
+                         id="skills-subtitle")
+            yield Input(placeholder="Search installed skills…", id="skills-search")
+            yield OptionList(id="skills-list")
+            yield Static(id="skills-detail")
+            with Horizontal(id="skills-actions"):
+                yield Button("Install user", id="skill-install-user", variant="primary")
+                yield Button("Install project", id="skill-install-project")
+                yield Button("Remove", id="skill-remove")
+                yield Button("Close", id="skill-close")
+            yield Static("↑↓ select  ·  Enter preview  ·  Tab actions  ·  Esc close", id="skills-footer")
+
+    def on_mount(self) -> None:
+        self.refresh_options("")
+        self.query_one("#skills-search", Input).focus()
+
+    def refresh_options(self, query: str) -> None:
+        options = self.query_one("#skills-list", OptionList)
+        options.clear_options()
+        self.matches = [item for item in self.skills
+                        if query.casefold() in " ".join(str(part) for part in item[:3]).casefold()]
+        for name, scope, description, _ in self.matches:
+            options.add_option(Option(f"{name:<28} {scope:<8} {description[:54]}",
+                                      id=f"{scope}:{name}"))
+        options.styles.height = min(12, max(4, len(self.matches) + 3))
+        if self.matches:
+            options.highlighted = 0
+        else:
+            options.add_option(Option("No matching skills" if self.skills else "No skills installed yet"))
+        self.query_one("#skill-remove", Button).disabled = not self.matches
+        self.update_detail()
+
+    def selected(self) -> tuple[str, str] | None:
+        index = self.query_one("#skills-list", OptionList).highlighted
+        if index is None or not 0 <= index < len(self.matches):
+            return None
+        name, scope, _, _ = self.matches[index]
+        return name, scope
+
+    def update_detail(self) -> None:
+        selection = self.selected()
+        detail = self.query_one("#skills-detail", Static)
+        if selection is None:
+            detail.update("No skills installed yet. Install a skill directory or Git repository to get started.")
+            return
+        name, scope = selection
+        item = next(item for item in self.matches if item[0] == name and item[1] == scope)
+        detail.update(f"{name}  ·  {scope}\n{item[2]}\n{item[3]}")
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.refresh_options(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if selected := self.selected():
+            self.dismiss(("preview", *selected))
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if selected := self.selected():
+            self.dismiss(("preview", *selected))
+
+    def on_key(self, event: events.Key) -> None:
+        if self.focused and self.focused.id == "skills-search" and event.key in ("up", "down"):
+            options = self.query_one("#skills-list", OptionList)
+            if self.matches:
+                options.highlighted = max(0, min(len(self.matches) - 1,
+                                                  (options.highlighted or 0) + (-1 if event.key == "up" else 1)))
+            event.stop()
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        self.update_detail()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        match event.button.id:
+            case "skill-install-user":
+                self.dismiss(("install", "", "user"))
+            case "skill-install-project":
+                self.dismiss(("install", "", "project"))
+            case "skill-remove":
+                if selected := self.selected():
+                    self.dismiss(("remove", *selected))
+            case "skill-close":
+                self.dismiss(None)
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
+
+
 class McpPanel(ModalScreen[tuple[str, str | None] | None]):
     CSS = """
     McpPanel { align: center middle; background: #10100fcc; }
@@ -66,13 +183,15 @@ class McpPanel(ModalScreen[tuple[str, str | None] | None]):
         list_height, detail_height = ((9, 5) if height >= 40 else
                                       (6, 4) if height >= 28 else
                                       (4, 3) if height >= 24 else (3, 2))
-        self.query_one("#mcp-list", OptionList).styles.height = list_height
+        self.query_one("#mcp-list", OptionList).styles.height = min(
+            list_height, max(4, len(self.servers) + 3))
         self.query_one("#mcp-detail", Static).styles.height = detail_height
 
     def set_servers(self, servers: list[dict]) -> None:
         self.servers = servers
         if not self.is_mounted:
             return
+        self.fit_height()
         options = self.query_one("#mcp-list", OptionList)
         options.clear_options()
         if servers:
@@ -102,7 +221,7 @@ class McpPanel(ModalScreen[tuple[str, str | None] | None]):
         item = next((value for value in self.servers if value.get("name") == self.selected), None)
         if not item:
             return
-        built_in = item.get("scope") in {"built-in", "dynamic"} and item.get("name") == "browser"
+        built_in = item.get("scope") in {"built-in", "dynamic"} and item.get("name") in {"browser", "interface"}
         self.query_one("#toggle", Button).label = ("Enable" if item.get("status") == "disabled"
                                                    else "Disable")
         for action in ("login", "logout", "remove"):
@@ -116,7 +235,8 @@ class McpPanel(ModalScreen[tuple[str, str | None] | None]):
             lines.append(str(item["error"])[:240])
         if names:
             lines.append(f"Tools: {names}")
-        lines.append("OAuth opens your browser. Disable keeps configuration; Logout clears its OAuth credentials.")
+        lines.append("Built into this app; available while Claude runs." if built_in else
+                     "OAuth opens your browser. Disable keeps configuration; Logout clears its OAuth credentials.")
         self.query_one("#mcp-detail", Static).update("\n".join(lines))
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
@@ -128,7 +248,8 @@ class McpPanel(ModalScreen[tuple[str, str | None] | None]):
         if event.option_id != "none":
             self.selected = event.option_id
             self.show_detail()
-            self.query_one("#login", Button).focus()
+            (self.query_one("#reconnect", Button) if self.query_one("#login", Button).disabled else
+             self.query_one("#login", Button)).focus()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         action = event.button.id or "close"
