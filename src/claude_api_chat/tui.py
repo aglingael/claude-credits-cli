@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import threading
 import time
+from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
 from textual import events
@@ -861,6 +862,8 @@ class ClaudeChatApp(App):
         self.terminal_commands: set[str] = set()
         self.command_catalog_ready = False
         self.background_tasks: dict[str, dict] = {}
+        self.terminal_runs: dict[str, dict] = {}
+        self.terminal_selected: str | None = None
         self.mcp_servers: list[dict] = []
 
     COMMAND_HELP = {
@@ -1159,7 +1162,68 @@ class ClaudeChatApp(App):
             sidebar.show_mode("files", toggle=False)
 
     def open_terminal(self, command: str = "", auto_run: bool = False) -> None:
+        if isinstance(self.screen, TerminalPanel):
+            if command:
+                self.screen.query_one("#terminal-command", TextArea).load_text(command)
+            if auto_run:
+                self.screen.run_command()
+            return
         self.push_screen(TerminalPanel(self.state.cwd, command, auto_run))
+
+    def new_terminal_tab(self, command: str, *, origin: str = "user",
+                         status: str = "starting") -> str:
+        run_id = uuid4().hex
+        self.terminal_runs[run_id] = {"command": command, "origin": origin,
+                                      "status": status, "chunks": [], "exit_code": None}
+        self.terminal_selected = run_id
+        return run_id
+
+    def terminal_request(self, request: dict) -> bool:
+        try:
+            if self.state.process is None or self.state.process.poll() is not None:
+                self.start_process(self._generation)
+            self.state.process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+            self.state.process.stdin.flush()
+            return True
+        except (OSError, AttributeError) as error:
+            self.add_note(f"Terminal worker unavailable: {error}", "cost")
+            return False
+
+    def run_terminal_command(self, command: str) -> str:
+        run_id = self.new_terminal_tab(command)
+        if not self.terminal_request({"type": "terminal_run", "run_id": run_id,
+                                      "command": command}):
+            self.terminal_runs[run_id]["status"] = "failed"
+        return run_id
+
+    def receive_terminal_event(self, event: dict) -> None:
+        run_id = str(event.get("run_id", ""))
+        if not run_id:
+            return
+        kind = event.get("type")
+        if kind == "terminal_started":
+            run = self.terminal_runs.setdefault(run_id, {
+                "command": event.get("command", ""), "origin": event.get("origin", "user"),
+                "status": "starting", "chunks": [], "exit_code": None})
+            run["status"] = "running"
+            if event.get("origin") == "claude":
+                self.terminal_selected = run_id
+                self.open_terminal()
+        else:
+            run = self.terminal_runs.get(run_id)
+            if run is None:
+                return
+            if kind == "terminal_output":
+                run["chunks"].append(str(event.get("text", "")))
+                if len(run["chunks"]) > 2000:
+                    del run["chunks"][:len(run["chunks"]) - 2000]
+            elif kind == "terminal_finished":
+                run["exit_code"] = event.get("exit_code")
+                run["status"] = "completed" if event.get("exit_code") == 0 else "failed"
+                if event.get("error"):
+                    run["chunks"].append(str(event["error"]))
+        if isinstance(self.screen, TerminalPanel):
+            self.screen.receive_event(event)
 
     def request_mcp_status(self, detail: str | None = None) -> None:
         try:
@@ -1621,6 +1685,8 @@ class ClaudeChatApp(App):
         kind = event.get("type")
         if kind == "ui_action":
             self.show_agent_requested_view(event)
+        elif kind in {"terminal_started", "terminal_output", "terminal_finished"}:
+            self.receive_terminal_event(event)
         elif kind == "command_catalog":
             self.command_catalog_ready = True
             for item in event.get("commands", []):
@@ -1880,6 +1946,11 @@ class ClaudeChatApp(App):
                 task["status"] = "interrupted"
                 task["finished_at"] = now
                 changed = True
+        for run in self.terminal_runs.values():
+            if run.get("status") in {"starting", "running"}:
+                run["status"] = "interrupted"
+        if isinstance(self.screen, TerminalPanel):
+            self.screen.refresh_tabs()
         if changed:
             save_task_cache(self.state.session_id, self.background_tasks)
             sidebar = next(iter(self.query(WorkspaceSidebar)), None)

@@ -12,7 +12,8 @@ PANELS = ("files", "tasks", "sessions", "connectors", "skills", "terminal",
           "actions", "permissions", "session_details")
 
 
-def server(cwd: Path, emit: Callable[[dict], None]):
+def server(cwd: Path, emit: Callable[[dict], None],
+           run_terminal: Callable[[str], str] | None = None):
     """Tell the TUI what to display without waiting for its panels to close."""
 
     @tool("show_file", "Open a local file in the user's Claude Credits file explorer while you keep working. "
@@ -48,4 +49,23 @@ def server(cwd: Path, emit: Callable[[dict], None]):
         return {"content": [{"type": "text", "text":
                 f"The {action} panel is opening. You can continue working."}]}
 
-    return create_sdk_mcp_server("interface", tools=[show_file, show_panel])
+    tools = [show_file, show_panel]
+    if run_terminal is not None:
+        @tool("run_terminal", "Start a nonblocking shell command or script in a new integrated terminal tab. "
+              "The tool immediately returns the job ID so you can continue working. Its output streams "
+              "to the user, and its exit code and captured output arrive as a follow-up message when finished. "
+              "Use this when a visible terminal run helps the user follow the work. "
+              "This command executes immediately after tool permission is granted.",
+              {"command": str})
+        async def run_terminal_tool(args):
+            command = str(args["command"])
+            if not command.strip():
+                return {"content": [{"type": "text", "text": "A command is required."}],
+                        "is_error": True}
+            run_id = run_terminal(command)
+            return {"content": [{"type": "text", "text":
+                    f"Terminal job {run_id} started. Continue other work. "
+                    "Its exit code and output will be delivered when it finishes."}]}
+
+        tools.append(run_terminal_tool)
+    return create_sdk_mcp_server("interface", tools=tools)

@@ -21,6 +21,7 @@ from claude_api_chat import mcp_config
 from claude_api_chat import skills
 from claude_api_chat import interface_tools
 from claude_api_chat import power
+from claude_api_chat.terminal_runner import TerminalRunner
 from claude_api_chat.browser_tools import Browser, server as browser_server
 from claude_api_chat.agent_worker import serialize
 from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ClaudeChatApp,
@@ -332,6 +333,58 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(events[-1]["panel"], "terminal")
             self.assertEqual(events[-1]["command"], "echo ready")
 
+    async def test_claude_terminal_tool_returns_before_job_finishes(self):
+        with tempfile.TemporaryDirectory() as root:
+            events = []
+            completed = []
+            runner = TerminalRunner(Path(root), events.append)
+
+            async def notify(result):
+                completed.append(result)
+
+            with patch.object(interface_tools, "create_sdk_mcp_server",
+                              side_effect=lambda name, tools: tools):
+                available = interface_tools.server(
+                    Path(root), events.append,
+                    lambda command: runner.start(command, origin="claude",
+                                                 on_complete=notify))
+            tool = {item.name: item for item in available}["run_terminal"]
+            response = await tool.handler({"command": "sleep 0.2; echo completed"})
+            self.assertIn("started", response["content"][0]["text"])
+            self.assertFalse(completed)
+            for _ in range(50):
+                if completed:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(len(completed), 1)
+            self.assertIn("completed", completed[0]["output"])
+            self.assertEqual(completed[0]["exit_code"], 0)
+            self.assertTrue(any(event["type"] == "terminal_finished" for event in events))
+            await runner.close()
+
+    async def test_terminal_jobs_run_in_parallel_and_report_separately(self):
+        with tempfile.TemporaryDirectory() as root:
+            events = []
+            results = []
+            runner = TerminalRunner(Path(root), events.append)
+
+            async def completed(result):
+                results.append(result)
+
+            first = runner.start("sleep 0.2; echo first", on_complete=completed)
+            second = runner.start("echo second", on_complete=completed)
+            for _ in range(60):
+                if len(results) == 2:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(len(results), 2)
+            self.assertEqual({item["run_id"] for item in results}, {first, second})
+            self.assertEqual(results[0]["run_id"], second)
+            self.assertTrue(all(item["exit_code"] == 0 for item in results))
+            self.assertEqual(len([item for item in events
+                                  if item["type"] == "terminal_finished"]), 2)
+            await runner.close()
+
     async def test_skills_panel_is_interactive(self):
         with tempfile.TemporaryDirectory() as root:
             app = ClaudeChatApp(args(cwd=root))
@@ -407,16 +460,35 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
     async def test_integrated_terminal_runs_command(self):
         app = ClaudeChatApp(args())
         async with app.run_test(size=(100, 35)) as pilot:
+            worker = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+            app.state.process = worker
             app.open_terminal("echo terminal-ok", auto_run=True)
             await pilot.pause()
             self.assertIsInstance(app.screen, TerminalPanel)
-            for _ in range(20):
-                if app.screen.process and app.screen.process.poll() is not None:
-                    break
-                await asyncio.sleep(0.05)
+            self.assertEqual(len(app.terminal_runs), 1)
+            run_id = next(iter(app.terminal_runs))
+            self.assertIn('"type": "terminal_run"', worker.stdin.getvalue())
+            app.receive_event(worker, {"type": "terminal_started", "run_id": run_id,
+                                       "origin": "user", "command": "echo terminal-ok"})
+            app.receive_event(worker, {"type": "terminal_output", "run_id": run_id,
+                                       "text": "terminal-ok\n"})
+            app.receive_event(worker, {"type": "terminal_finished", "run_id": run_id,
+                                       "exit_code": 0})
             await pilot.pause()
-            self.assertEqual(app.screen.process.returncode, 0)
+            self.assertEqual(app.terminal_runs[run_id]["exit_code"], 0)
             self.assertTrue(app.screen.query_one("#terminal-log").lines)
+            app.receive_event(worker, {"type": "terminal_started", "run_id": "claude-job",
+                                       "origin": "claude", "command": "sleep 2"})
+            await pilot.pause()
+            self.assertEqual(len(app.terminal_runs), 2)
+            self.assertEqual(app.screen.selected_run, "claude-job")
+            app.screen.dismiss(None)
+            await pilot.pause()
+            app.open_terminal()
+            await pilot.pause()
+            self.assertEqual(len(app.terminal_runs), 2)
+            self.assertEqual(app.terminal_runs["claude-job"]["status"], "running")
+            app.state.process = None
             app.action_quit()
 
     async def test_interactive_skill_install_and_remove(self):

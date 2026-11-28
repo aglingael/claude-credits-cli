@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
-import signal
 import subprocess
-import threading
 
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, OptionList, RichLog, Static, TextArea
+from textual.widgets import Button, Input, Label, OptionList, RichLog, Static, Tab, Tabs, TextArea
 from textual.widgets.option_list import Option
 
 
@@ -267,6 +264,8 @@ class TerminalPanel(ModalScreen[None]):
     TerminalPanel { align: center middle; background: #10100fcc; }
     #terminal-card { width: 92%; height: 82%; border: round #d97757;
                      background: #1e1d1b; padding: 1 2; }
+    #terminal-tabs { height: 2; background: #302a26; }
+    #terminal-tabs Tab.-active { background: #704b3e; color: #fff4eb; }
     #terminal-log { height: 1fr; background: #151514; color: #e9e5df;
                     border: solid #443c36; margin: 1 0; }
     #terminal-command { height: 4; border: solid #845b4c; }
@@ -280,12 +279,15 @@ class TerminalPanel(ModalScreen[None]):
         self.cwd = cwd
         self.initial_command = command
         self.auto_run = auto_run
-        self.process: subprocess.Popen | None = None
+        self.selected_run: str | None = None
+        self.draft_command = command
 
     def compose(self) -> ComposeResult:
         with Vertical(id="terminal-card"):
-            yield Label(f"TERMINAL  ·  {self.cwd}  ·  Esc close")
-            yield RichLog(id="terminal-log", highlight=False, markup=False, wrap=True)
+            yield Label(f"TERMINAL  ·  {self.cwd}  ·  runs continue when this panel closes")
+            yield Tabs(Tab("+ New", id="terminal-draft"), id="terminal-tabs")
+            yield RichLog(id="terminal-log", highlight=False, markup=False, wrap=True,
+                          max_lines=2000)
             yield TextArea(self.initial_command, id="terminal-command")
             with Horizontal(id="terminal-actions"):
                 yield Button("Run", id="terminal-run", variant="primary")
@@ -295,65 +297,77 @@ class TerminalPanel(ModalScreen[None]):
             yield Input(placeholder="Input for a running command · Enter to send", id="terminal-stdin")
 
     def on_mount(self) -> None:
+        self.refresh_tabs(select=self.app.terminal_selected)
         self.query_one("#terminal-command", TextArea).focus()
         if self.auto_run:
             self.call_after_refresh(self.run_command)
 
-    def write_output(self, value: str) -> None:
-        if self.is_mounted:
-            self.query_one("#terminal-log", RichLog).write(Text.from_ansi(value.rstrip("\r\n")))
+    def refresh_tabs(self, select: str | None = None) -> None:
+        tabs = self.query_one("#terminal-tabs", Tabs)
+        for run_id, run in self.app.terminal_runs.items():
+            tab_id = f"terminal-{run_id}"
+            status = run.get("status", "running")
+            marker = "●" if status in {"starting", "running"} else "✓" if status == "completed" else "✕"
+            label = f"{marker} {run.get('command', '')[:20]}"
+            existing = next((tab for tab in tabs.query(Tab) if tab.id == tab_id), None)
+            if existing is None:
+                tabs.add_tab(Tab(label, id=tab_id))
+            else:
+                existing.label = label
+        if select and select in self.app.terminal_runs:
+            self.selected_run = select
+            tabs.active = f"terminal-{select}"
+        self.show_selected()
+
+    def show_selected(self) -> None:
+        log = self.query_one("#terminal-log", RichLog)
+        log.clear()
+        if self.selected_run is None:
+            log.write("Start a command to create a tab. Other tabs keep running in parallel.")
+            self.query_one("#terminal-stop", Button).disabled = True
+            return
+        run = self.app.terminal_runs.get(self.selected_run)
+        if run is None:
+            return
+        for chunk in run.get("chunks", []):
+            log.write(Text.from_ansi(chunk.rstrip("\r\n")))
+        if run.get("exit_code") is not None:
+            log.write(f"[exit {run['exit_code']}]")
+        self.query_one("#terminal-stop", Button).disabled = run.get("status") not in {"starting", "running"}
+
+    def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
+        editor = self.query_one("#terminal-command", TextArea)
+        if self.selected_run is None:
+            self.draft_command = editor.text
+        tab_id = event.tab.id or ""
+        self.selected_run = tab_id.removeprefix("terminal-") if tab_id != "terminal-draft" else None
+        self.app.terminal_selected = self.selected_run
+        editor.load_text(self.app.terminal_runs[self.selected_run]["command"]
+                         if self.selected_run else self.draft_command)
+        self.show_selected()
+
+    def receive_event(self, event: dict) -> None:
+        run_id = event.get("run_id")
+        if event.get("type") == "terminal_started" and event.get("origin") == "claude":
+            self.refresh_tabs(select=run_id)
+        else:
+            self.refresh_tabs()
 
     def run_command(self) -> None:
-        if self.process and self.process.poll() is None:
-            self.write_output("A command is already running. Stop it first.")
-            return
         command = self.query_one("#terminal-command", TextArea).text.strip()
         if not command:
             return
-        self.write_output(f"$ {command}")
-        try:
-            self.process = subprocess.Popen(command, shell=True, cwd=self.cwd,
-                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=subprocess.STDOUT, text=True,
-                                            encoding="utf-8", errors="replace", bufsize=1,
-                                            start_new_session=os.name == "posix")
-        except OSError as error:
-            self.write_output(str(error))
-            return
-        process = self.process
-
-        def read_output():
-            try:
-                with process.stdout:
-                    for line in process.stdout:
-                        self.app.call_from_thread(self.write_output, line)
-                result = process.wait()
-                self.app.call_from_thread(self.write_output, f"[exit {result}]")
-            except RuntimeError:
-                pass
-            finally:
-                if process.stdin:
-                    process.stdin.close()
-
-        threading.Thread(target=read_output, daemon=True).start()
+        run_id = self.app.run_terminal_command(command)
+        self.refresh_tabs(select=run_id)
 
     def stop_command(self) -> None:
-        process = self.process
-        if process and process.poll() is None:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGTERM)
-            else:
-                process.terminate()
-            self.write_output("[stopped]")
+        if self.selected_run:
+            self.app.terminal_request({"type": "terminal_stop", "run_id": self.selected_run})
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if self.process and self.process.poll() is None and self.process.stdin:
-            try:
-                self.process.stdin.write(event.value + "\n")
-                self.process.stdin.flush()
-                self.write_output("[input sent]")
-            except OSError as error:
-                self.write_output(str(error))
+        if self.selected_run:
+            self.app.terminal_request({"type": "terminal_input", "run_id": self.selected_run,
+                                       "value": event.value})
         event.input.value = ""
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -363,10 +377,12 @@ class TerminalPanel(ModalScreen[None]):
         elif action == "terminal-interactive":
             command = self.query_one("#terminal-command", TextArea).text.strip()
             if command:
-                self.stop_command()
+                run_id = self.app.new_terminal_tab(command, origin="user", status="running")
+                self.refresh_tabs(select=run_id)
                 with self.app.suspend():
                     result = subprocess.call(command, shell=True, cwd=self.cwd)
-                self.write_output(f"$ {command}\n[interactive exit {result}]")
+                self.app.receive_terminal_event({"type": "terminal_finished", "run_id": run_id,
+                                                 "exit_code": result})
         elif action == "terminal-stop":
             self.stop_command()
         elif action == "terminal-close":
@@ -374,6 +390,3 @@ class TerminalPanel(ModalScreen[None]):
 
     def key_escape(self) -> None:
         self.dismiss(None)
-
-    def on_unmount(self) -> None:
-        self.stop_command()
