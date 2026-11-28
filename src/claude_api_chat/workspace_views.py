@@ -217,7 +217,7 @@ class FilePanel(ModalScreen[None]):
             return
         text = data.decode("utf-8", errors="replace")
         if path.suffix.lower() in {".md", ".markdown"}:
-            pane.mount(Markdown(text))
+            pane.mount(Markdown(text, open_links=False))
             return
         try:
             lexer = get_lexer_for_filename(path.name, text).aliases[0]
@@ -225,6 +225,17 @@ class FilePanel(ModalScreen[None]):
             lexer = "text"
         pane.mount(Static(Syntax(text, lexer, theme="monokai", line_numbers=True,
                                  word_wrap=True, background_color="#242320")))
+
+    def on_markdown_link_clicked(self, event: Markdown.LinkClicked) -> None:
+        event.stop()
+        if self.selected_path:
+            from .tui import local_link_path
+            linked = local_link_path(event.href, self.selected_path.parent)
+            if linked:
+                self.preview_file(linked)
+                return
+        if event.href.startswith(("https://", "http://")):
+            self.app.open_url(event.href)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "close-files":
@@ -298,8 +309,8 @@ class WorkspaceSidebar(Vertical):
         self.query_one("#workspace-file-tree", ProjectTree).display = False
         self.refresh_tasks()
 
-    def show_mode(self, mode: str) -> None:
-        if self.mode == mode and self.has_class("visible"):
+    def show_mode(self, mode: str, *, toggle: bool = True) -> None:
+        if toggle and self.mode == mode and self.has_class("visible"):
             self.hide()
             return
         self.mode = mode
@@ -314,6 +325,31 @@ class WorkspaceSidebar(Vertical):
             "Select a task for details." if mode == "tasks" else
             "Select a file for a larger preview.")
         (tasks if mode == "tasks" else files).focus()
+
+    async def reveal_file(self, path: Path) -> None:
+        """Expand the tree to a linked file and let the user choose how to open it."""
+        path = path.resolve()
+        root = self.root_path if path.is_relative_to(self.root_path) else path.parent
+        if root != self.root_path:
+            self.set_root(root)
+        self.show_mode("files", toggle=False)
+        tree = self.query_one("#workspace-file-tree", ProjectTree)
+        await tree.reload()
+        node = tree.root
+        for part in path.relative_to(root).parts:
+            await tree.reload_node(node)
+            node.expand()
+            child = next((item for item in node.children if item.data and
+                          item.data.path.name == part), None)
+            if child is None:
+                self.query_one("#workspace-note", Static).update(str(path))
+                return
+            node = child
+        tree.select_node(node)
+        tree.move_cursor(node)
+        tree.scroll_to_node(node, animate=False)
+        self.query_one("#workspace-note", Static).update(
+            "Enter to preview · Expand for full view")
 
     def hide(self) -> None:
         self.remove_class("visible")

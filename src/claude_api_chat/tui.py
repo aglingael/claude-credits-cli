@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import threading
 import time
+from urllib.parse import unquote, urlsplit
 
 from textual import events
 from textual.app import App, ComposeResult
@@ -31,6 +32,25 @@ from claude_agent_sdk import (fork_session, get_session_info, list_sessions,
 from . import core
 from .auth import BILLING_URL
 from .workspace_views import FilePanel, TaskPanel, WorkspaceSidebar, load_saved_tasks
+
+
+def local_link_path(href: str, cwd: Path) -> Path | None:
+    """Resolve a Markdown link to an existing local file, if it names one."""
+    if href.rsplit(":", 1)[-1].isdigit() and "://" not in href:
+        href = href.rsplit(":", 1)[0]
+    parsed = urlsplit(href)
+    if parsed.scheme == "file":
+        if parsed.netloc not in ("", "localhost"):
+            return None
+        name = unquote(parsed.path)
+    elif parsed.scheme and not (os.name == "nt" and len(parsed.scheme) == 1):
+        return None
+    else:
+        name = unquote(parsed.path)
+    candidate = Path(name).expanduser()
+    if not candidate.is_absolute():
+        candidate = cwd / candidate
+    return candidate.resolve() if candidate.is_file() else None
 
 
 class Composer(TextArea):
@@ -660,6 +680,7 @@ class ClaudeChatApp(App):
     .user-message { background: #302d2a; padding: 1 1; margin-bottom: 1; }
     .user-message MarkdownParagraph { margin: 0; }
     .assistant-message { background: transparent; }
+    .message { link-color: #d9a28c; link-style: underline; }
     .tool { width: 100%; max-width: 132; color: #a99e96; padding-left: 1; height: auto; }
     .cost { width: 100%; max-width: 132; color: #d4a66a; padding-left: 1; height: auto; }
     .billing-note { width: 100%; max-width: 132; height: auto; padding-left: 1; }
@@ -832,10 +853,19 @@ class ClaudeChatApp(App):
         area = self.query_one("#conversation", VerticalScroll)
         classes = "user" if role == "user" else "assistant"
         area.mount(Static("You" if role == "user" else "Claude", classes=f"speaker {classes}-label"))
-        widget = Markdown(value or " ", classes=f"message {classes}-message")
+        widget = Markdown(value or " ", classes=f"message {classes}-message", open_links=False)
         area.mount(widget)
         self.scroll_if_following()
         return widget
+
+    async def on_markdown_link_clicked(self, event: Markdown.LinkClicked) -> None:
+        path = local_link_path(event.href, self.state.cwd)
+        if path:
+            await self.query_one("#workspace-sidebar", WorkspaceSidebar).reveal_file(path)
+        elif urlsplit(event.href).scheme in {"http", "https", "mailto"}:
+            self.open_url(event.href)
+        else:
+            self.notify("Linked local file not found.")
 
     def on_markdown_table_of_contents_updated(self, event: Markdown.TableOfContentsUpdated) -> None:
         for table in event.markdown.query("MarkdownTableContent"):

@@ -11,11 +11,13 @@ import uuid
 from unittest.mock import patch
 
 from textual import events
+from textual.widgets import Markdown
 from claude_api_chat import core
 from claude_api_chat import auth
 from claude_api_chat import agent_worker
 from claude_api_chat.agent_worker import serialize
-from claude_api_chat.tui import ActionHub, ApprovalScreen, ClaudeChatApp, SessionDetails, history
+from claude_api_chat.tui import (ActionHub, ApprovalScreen, ClaudeChatApp,
+                                  SessionDetails, history, local_link_path)
 from claude_api_chat.workspace_views import FilePanel, TaskPanel, WorkspaceSidebar, load_saved_tasks
 from claude_agent_sdk.types import (AssistantMessage, ResultMessage, TaskStartedMessage,
                                     TaskUpdatedMessage, TextBlock, ToolUseBlock)
@@ -31,6 +33,15 @@ def args(**overrides):
 
 
 class TranscriptTests(unittest.TestCase):
+    def test_local_markdown_links_resolve_files_and_lines(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "sample.py"
+            path.write_text("print(1)\n", encoding="utf-8")
+            self.assertEqual(local_link_path("sample.py#L10", Path(root)), path.resolve())
+            self.assertEqual(local_link_path("sample.py:10", Path(root)), path.resolve())
+            self.assertEqual(local_link_path(path.as_uri(), Path(root)), path.resolve())
+            self.assertIsNone(local_link_path("https://example.com", Path(root)))
+
     def test_resume_history_and_cost_baseline(self):
         with tempfile.TemporaryDirectory() as root:
             session_id = str(uuid.uuid4())
@@ -136,6 +147,25 @@ class TranscriptTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_file_link_reveals_it_in_sidebar(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "src"
+            folder.mkdir()
+            path = folder / "sample.py"
+            path.write_text("print(1)\n", encoding="utf-8")
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(110, 34)) as pilot:
+                message = app.add_message("assistant", "See [sample](src/sample.py#L1).")
+                await pilot.pause()
+                message.post_message(Markdown.LinkClicked(message, "src/sample.py#L1"))
+                await pilot.pause(0.1)
+                sidebar = app.query_one("#workspace-sidebar", WorkspaceSidebar)
+                self.assertTrue(sidebar.has_class("visible"))
+                self.assertEqual(sidebar.mode, "files")
+                self.assertEqual(sidebar.query_one("#workspace-file-tree").cursor_node.data.path,
+                                 path.resolve())
+                app.action_quit()
+
     async def test_tasks_and_files_panels(self):
         with tempfile.TemporaryDirectory() as root:
             source = Path(root) / "sample.py"
