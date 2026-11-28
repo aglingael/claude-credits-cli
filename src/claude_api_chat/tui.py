@@ -357,6 +357,25 @@ class ActionHub(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class StartupResumeCard(Vertical):
+    def __init__(self, session) -> None:
+        super().__init__(id="startup-resume")
+        self.session = session
+
+    def compose(self) -> ComposeResult:
+        title = " ".join((getattr(self.session, "custom_title", None)
+                          or self.session.summary or "Untitled session").split())
+        yield Static("CONTINUE WHERE YOU LEFT OFF", classes="startup-resume-heading")
+        yield Static(title[:100], classes="startup-resume-title")
+        yield Static(middle_ellipsis(self.session.cwd or "Unknown project", 82),
+                     classes="startup-resume-path")
+        with Horizontal(classes="startup-resume-actions"):
+            yield Button("↶ Resume last", id="startup-resume-button", variant="primary")
+            yield Button("Browse sessions", id="startup-browse-button")
+        yield Static("Or type below to start a new conversation.",
+                     classes="startup-resume-hint")
+
+
 class SessionPicker(ModalScreen[str | None]):
     CSS = """
     SessionPicker { align: center middle; background: #10100fcc; }
@@ -776,6 +795,14 @@ class ClaudeChatApp(App):
     #billing-status { width: auto; height: 1; }
     #main-body { height: 1fr; }
     #conversation { width: 1fr; height: 1fr; scrollbar-size: 1 1; padding: 1 2; align: center top; }
+    #startup-resume { width: 100%; max-width: 94; height: auto; margin: 1 0;
+                      padding: 1 2; border: round #845b4c; background: #242320; }
+    .startup-resume-heading { height: 1; color: #d9a28c; text-style: bold; }
+    .startup-resume-title { height: auto; color: #f4eee8; text-style: bold; margin-top: 1; }
+    .startup-resume-path { height: auto; color: #a99e96; }
+    .startup-resume-actions { height: 3; margin-top: 1; }
+    .startup-resume-actions Button { width: auto; min-width: 17; margin-right: 1; }
+    .startup-resume-hint { height: 1; color: #a99e96; }
     #slash-wrap { display: none; height: 12; max-height: 40%; align: center top; }
     #slash-wrap.visible { display: block; }
     #slash-heading { width: 88%; max-width: 132; height: 1; padding: 0 1;
@@ -864,6 +891,7 @@ class ClaudeChatApp(App):
         self.background_tasks: dict[str, dict] = {}
         self.terminal_runs: dict[str, dict] = {}
         self.terminal_selected: str | None = None
+        self.last_session_id: str | None = None
         self.mcp_servers: list[dict] = []
 
     COMMAND_HELP = {
@@ -924,17 +952,45 @@ class ClaudeChatApp(App):
         self.update_status()
         self.set_interval(1, self.refresh_task_timers)
         self.query_one("#composer", TextArea).focus()
-        if self.preload_commands and not self.initial_session:
-            self.start_process(self._generation)
         if self.initial_session:
             self.open_session(self.initial_session)
         elif self.pick_at_start:
             self.action_sessions()
         else:
-            self.add_note("Ready to chat. Type /menu (or press Ctrl+K) to open the action menu."
-                          " Previous shell commands remain in your terminal.")
-            if self.starting_balance is None:
-                self.add_billing_note("Use /balance USD for a local estimate")
+            self.show_start_note()
+            self.offer_last_session()
+            if self.preload_commands:
+                self.start_process(self._generation)
+
+    def show_start_note(self) -> None:
+        self.add_note("Ready to chat. Type /menu (or press Ctrl+K) to open the action menu."
+                      " Previous shell commands remain in your terminal.")
+        if self.starting_balance is None:
+            self.add_billing_note("Use /balance USD for a local estimate")
+
+    def offer_last_session(self) -> None:
+        session_id = core.load_last_session()
+        info = get_session_info(session_id) if session_id else None
+        if info is None and not core.LAST_SESSION.exists():
+            try:
+                info = next((session for session in list_sessions(
+                    limit=20, include_worktrees=True)
+                    if core.session_file(session.session_id) and session.cwd
+                    and Path(session.cwd).is_dir()), None)
+            except (OSError, ValueError, RuntimeError):
+                info = None
+            if info:
+                session_id = info.session_id
+        if info and info.cwd and not Path(info.cwd).is_dir():
+            info = None
+        self.last_session_id = session_id if info else None
+        if info and self.state.session_id is None:
+            self.query_one("#conversation", ConversationScroll).mount(StartupResumeCard(info))
+
+    def clear_last_session_offer(self) -> None:
+        self.last_session_id = None
+        for card in self.query("#startup-resume"):
+            card.remove()
 
     def update_status(self) -> None:
         session = (self.state.session_id or "new")[:8]
@@ -1049,6 +1105,10 @@ class ClaudeChatApp(App):
             self.push_screen(ModePicker(self.state.permission_mode), self.set_permission_mode)
         elif event.button.id == "tasks-switch":
             self.action_tasks()
+        elif event.button.id == "startup-resume-button" and self.last_session_id:
+            self.open_session(self.last_session_id)
+        elif event.button.id == "startup-browse-button":
+            self.action_sessions()
 
     def action_command_menu(self) -> None:
         self.push_screen(ActionHub(), self.action_chosen)
@@ -1623,6 +1683,7 @@ class ClaudeChatApp(App):
         self.hide_slash()
         if "\n" not in prompt and prompt.startswith("/") and self.command(prompt):
             return
+        self.clear_last_session_offer()
         self.add_message("user", prompt)
         self.current_reply = self.add_message("assistant", "⠋ Thinking…")
         self.reply_text = ""
@@ -1681,6 +1742,8 @@ class ClaudeChatApp(App):
             if self.state.session_id != event["session_id"]:
                 core.save_session_mode(event["session_id"], self.state.permission_mode)
             self.state.session_id = event["session_id"]
+            core.save_last_session(self.state.session_id)
+            self.clear_last_session_offer()
             self.update_status()
         kind = event.get("type")
         if kind == "ui_action":
@@ -1949,8 +2012,9 @@ class ClaudeChatApp(App):
         for run in self.terminal_runs.values():
             if run.get("status") in {"starting", "running"}:
                 run["status"] = "interrupted"
-        if isinstance(self.screen, TerminalPanel):
-            self.screen.refresh_tabs()
+        terminal_panel = next(iter(self.query(TerminalPanel)), None)
+        if terminal_panel is not None and terminal_panel.is_mounted:
+            terminal_panel.refresh_tabs()
         if changed:
             save_task_cache(self.state.session_id, self.background_tasks)
             sidebar = next(iter(self.query(WorkspaceSidebar)), None)
@@ -2186,6 +2250,9 @@ class ClaudeChatApp(App):
     def open_session(self, session_id: str) -> None:
         self.close_process()
         self.state.session_id = session_id
+        self.clear_last_session_offer()
+        if core.session_file(session_id):
+            core.save_last_session(session_id)
         self.state.permission_mode = (
             self.state.default_permission_mode if self.state.permission_mode_override else
             core.load_session_mode(session_id) or self.state.default_permission_mode

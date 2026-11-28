@@ -243,6 +243,76 @@ class TranscriptTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        storage = tempfile.TemporaryDirectory()
+        self.addCleanup(storage.cleanup)
+        last_session = patch.object(core, "LAST_SESSION", Path(storage.name) / "last-session.json")
+        last_session.start()
+        self.addCleanup(last_session.stop)
+
+    async def test_last_session_shortcut_keeps_new_chat_until_selected(self):
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(core, "PROJECTS", Path(root) / "projects"):
+            session_id = str(uuid.uuid4())
+            session_path = core.PROJECTS / "sample" / f"{session_id}.jsonl"
+            session_path.parent.mkdir(parents=True)
+            session_path.write_text("", encoding="utf-8")
+            core.save_last_session(session_id)
+            info = SimpleNamespace(session_id=session_id, cwd=root,
+                                   summary="Previous work", custom_title=None)
+            with patch("claude_api_chat.tui.get_session_info", return_value=info):
+                app = ClaudeChatApp(args(cwd=root))
+                async with app.run_test(size=(100, 30)) as pilot:
+                    await pilot.pause()
+                    self.assertEqual(len(app.query("#startup-resume")), 1)
+                    self.assertIsNone(app.state.session_id)
+                    await pilot.click("#startup-resume-button")
+                    await pilot.pause()
+                    self.assertEqual(app.state.session_id, session_id)
+                    self.assertEqual(len(app.query("#startup-resume")), 0)
+                    app.action_quit()
+
+                app = ClaudeChatApp(args(cwd=root))
+                async with app.run_test(size=(100, 30)) as pilot:
+                    await pilot.pause()
+                    self.assertEqual(len(app.query("#startup-resume")), 1)
+                    worker = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+                    app.state.process = worker
+                    app.query_one("#composer").load_text("Start fresh")
+                    app.action_send()
+                    await pilot.pause()
+                    self.assertIsNone(app.state.session_id)
+                    self.assertEqual(len(app.query("#startup-resume")), 0)
+                    self.assertIn("Start fresh", worker.stdin.getvalue())
+                    app.state.process = None
+                    app.action_quit()
+
+    async def test_deleted_last_session_is_not_offered(self):
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(core, "PROJECTS", Path(root) / "projects"):
+            core.save_last_session(str(uuid.uuid4()))
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(90, 28)):
+                self.assertEqual(len(app.query("#startup-resume")), 0)
+                app.action_quit()
+
+    async def test_existing_session_is_offered_before_first_saved_shortcut(self):
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(core, "PROJECTS", Path(root) / "projects"):
+            session_id = str(uuid.uuid4())
+            session_path = core.PROJECTS / "sample" / f"{session_id}.jsonl"
+            session_path.parent.mkdir(parents=True)
+            session_path.write_text("", encoding="utf-8")
+            info = SimpleNamespace(session_id=session_id, cwd=root,
+                                   summary="Recent session", custom_title=None)
+            with patch("claude_api_chat.tui.list_sessions", return_value=[info]):
+                app = ClaudeChatApp(args(cwd=root))
+                async with app.run_test(size=(90, 28)) as pilot:
+                    await pilot.pause()
+                    self.assertEqual(app.last_session_id, session_id)
+                    self.assertEqual(len(app.query("#startup-resume")), 1)
+                    app.action_quit()
+
     async def test_permission_mode_is_restored_on_resume_and_new_session_resets(self):
         with tempfile.TemporaryDirectory() as root, patch.object(core, "SESSION_MODES", Path(root)):
             first, second = str(uuid.uuid4()), str(uuid.uuid4())

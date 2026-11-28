@@ -32,6 +32,7 @@ except ImportError:
 
 PROJECTS = Path.home() / ".claude" / "projects"
 SESSION_MODES = user_data_path("claude-credits-cli") / "session-modes"
+LAST_SESSION = user_data_path("claude-credits-cli") / "last-session.json"
 PERMISSION_MODES = frozenset(("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions"))
 COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
 COMMANDS = ("/help", "/multi", "/sessions", "/resume", "/new", "/clear",
@@ -338,6 +339,31 @@ def session_file(session_id):
     except ValueError:
         return None
     return next(PROJECTS.glob(f"*/{session_id}.jsonl"), None)
+
+
+def load_last_session() -> str | None:
+    try:
+        data = json.loads(LAST_SESSION.read_text(encoding="utf-8"))
+        session_id = data.get("session_id")
+        return session_id if isinstance(session_id, str) and session_file(session_id) else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def save_last_session(session_id: str | None) -> None:
+    if not session_id:
+        return
+    try:
+        uuid.UUID(session_id)
+        LAST_SESSION.parent.mkdir(parents=True, exist_ok=True)
+        temporary = LAST_SESSION.with_name(LAST_SESSION.name + f".{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(json.dumps({"session_id": session_id}), encoding="utf-8")
+            temporary.replace(LAST_SESSION)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
 
 
 def session_mode_path(session_id: str) -> Path:
