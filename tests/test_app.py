@@ -2030,6 +2030,37 @@ for number, line in enumerate(prompts, 1):
                     self.assertIn("/mcp login", app.slash_matches)
                     app.action_quit()
 
+    async def test_sidebar_shows_claudes_plan_and_readable_tasks(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(120, 34)) as pilot:
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            sidebar = app.query_one("#workspace-sidebar", WorkspaceSidebar)
+            app.action_tasks()
+            await pilot.pause()
+            self.assertIn("Nothing running", str(sidebar.query_one("#workspace-note").render()))
+            app.query_one("#composer").insert("go")
+            app.action_send()
+            app.receive_event(worker, {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "p1", "name": "TodoWrite", "input": {"todos": [
+                    {"content": "Read code", "status": "completed"},
+                    {"content": "Fix bug", "activeForm": "Fixing bug", "status": "in_progress"}]}}]}})
+            app.receive_event(worker, {"type": "task_started", "task_id": "a1", "task_type": "subagent",
+                                       "description": "Review the authentication module"})
+            await pilot.pause(0.3)
+            plan = str(sidebar.query_one("#workspace-plan").render())
+            self.assertIn("1/2 done", plan)
+            self.assertIn("◐ Fixing bug", plan)
+            self.assertTrue(str(app.query_one("#tasks-switch").label).startswith("Plan 1/2"))
+            row = str(sidebar.query_one("#workspace-task-list").get_option_at_index(0).prompt)
+            self.assertTrue(row.splitlines()[1].strip().startswith("Review the authentication"))
+            self.assertIn("Agent · running", row.splitlines()[0])
+            self.assertNotIn("Fixing bug", str(app.query_one("#activity").render()))  # Not shown twice.
+            app.state.process = None
+            app.busy = False
+            app.action_quit()
+
 
 class FakeWorker:
     """Stand-in for a live worker process."""

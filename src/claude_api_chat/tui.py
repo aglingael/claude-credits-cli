@@ -1255,7 +1255,7 @@ class ClaudeChatApp(App):
     #queue { display: none; }
     #footer-row { height: 1; padding: 0 1; }
     #hint { width: 1fr; height: 1; color: #8f857e; overflow: hidden; }
-    #mode-hint { width: auto; height: 1; color: #8f857e; }
+    #mode-hint { width: auto; height: 1; padding-left: 2; color: #8f857e; }
     #mode-hint.active { color: #e0b875; }
     #welcome { width: 100%; max-width: 94; height: auto; margin: 0; padding: 0 2;
                border: round #845b4c; background: #1f1e1c; }
@@ -1545,6 +1545,10 @@ class ClaudeChatApp(App):
         agent_count = len(active_tasks) - task_count
         tasks_switch = self.query_one("#tasks-switch", Button)
         tasks_switch.label = f"Tasks: {task_count} · Agents: {agent_count}"
+        todos = [todo for todo in self.todos if isinstance(todo, dict)]
+        if todos:
+            done = sum(todo.get("status") == "completed" for todo in todos)
+            tasks_switch.label = f"Plan {done}/{len(todos)} · " + str(tasks_switch.label)
         # Only take room in the status bar when there is background work to see.
         tasks_switch.display = bool(active_tasks or self.todos)
         self.refresh_activity()
@@ -3179,7 +3183,9 @@ class ClaudeChatApp(App):
         details.append("esc to interrupt")
         line = Text.assemble((frame + " ", "bold #d97757"), (verb + "…", "bold #e8e2dc"),
                              ("  (" + " · ".join(details) + ")", "#a99e96"))
-        todos = todo_lines(self.todos) if any(
+        sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
+        plan_shown = sidebar.has_class("visible") and sidebar.mode == "tasks"
+        todos = todo_lines(self.todos) if not plan_shown and any(
             isinstance(todo, dict) and todo.get("status") != "completed" for todo in self.todos) else []
         activity.update(Text("\n").join([line, *todos]))
         activity.add_class("visible")
@@ -3274,6 +3280,8 @@ class ClaudeChatApp(App):
             self.running_tools[tool_id] = block.get("name", "tool")
         if block.get("name") == "TodoWrite":
             self.todos = (block.get("input") or {}).get("todos") or []
+            self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
+            self.update_status()
         line = ToolLine(block, self.state.cwd)
         self.query_one("#conversation", VerticalScroll).mount(line)
         if tool_id:
