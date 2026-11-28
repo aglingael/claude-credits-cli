@@ -93,6 +93,9 @@ class BackgroundRun:
     tasks: dict
     active_model: str | None
     queued: list = field(default_factory=list)
+    todos: list = field(default_factory=list)
+    output_style: str | None = None
+    restart_after_turn: bool = False
 
 
 def apply_task_event(tasks: dict, event: dict) -> bool:
@@ -331,7 +334,7 @@ class Composer(TextArea):
             event.prevent_default()
             event.stop()
         elif event.key == "escape" and self.app.busy:
-            self.app.action_cancel()  # As in Claude Code: Esc interrupts.
+            self.app.escape_interrupt()  # As in Claude Code: Esc interrupts.
             event.prevent_default()
             event.stop()
         elif event.key == "escape":
@@ -1151,6 +1154,8 @@ class QuestionScreen(ModalScreen[str | None]):
     def answer(self) -> str:
         labels = [str(self.options[index].get("label", "")) for index in sorted(self.selected)]
         typed = self.query_one("#answer", Input).value.strip()
+        if typed and self.options and typed not in {str(option.get("label")) for option in self.options}:
+            typed = core.parse_question_answer(typed, self.options)  # "2" or "1, 3" pick options.
         return ", ".join(filter(None, [*labels, typed]))
 
     def submit_answer(self) -> None:
@@ -1537,6 +1542,10 @@ class ClaudeChatApp(App):
         # Output of !commands, sent to Claude with the next prompt.
         self.shell_context: list[str] = []
         self.pending_rewind: tuple[dict, str] | None = None
+        # Re-attached mid-message: the first full message replaces the partial text.
+        self.reattached_mid_turn = False
+        # Changes whenever another conversation is shown (see reset_session_view).
+        self.view_token = 0
 
     COMMAND_HELP = {
         "/help": "Show keyboard shortcuts and commands", "/sessions": "Browse sessions across projects and worktrees",
@@ -2102,7 +2111,7 @@ class ClaudeChatApp(App):
             self.terminal_runs[run_id]["status"] = "failed"
         return run_id
 
-    def receive_terminal_event(self, event: dict) -> None:
+    def receive_terminal_event(self, event: dict, owner=None) -> None:
         run_id = str(event.get("run_id", ""))
         if not run_id:
             return
@@ -2112,6 +2121,8 @@ class ClaudeChatApp(App):
                 "command": event.get("command", ""), "origin": event.get("origin", "user"),
                 "status": "starting", "chunks": [], "exit_code": None})
             run["status"] = "running"
+            if owner is not None:
+                run["owner"] = owner  # The Claude process whose worker runs this job.
             if event.get("origin") == "claude":
                 self.terminal_selected = run_id
                 self.open_terminal()
@@ -2764,6 +2775,7 @@ class ClaudeChatApp(App):
         if injected:
             # Claude Code reads it at its next step, or answers it in a follow-up turn.
             self.finish_thinking()
+            self.close_segment()
             self.current_reply = self.add_message("assistant", "⠋ Claude will read this at its next step…")
             self.reply_text = ""
             self.segment_is_placeholder = True
@@ -2788,6 +2800,7 @@ class ClaudeChatApp(App):
         self.query_one("#conversation", VerticalScroll).mount(line)
         self.scroll_if_following()
         cwd = self.state.cwd
+        token = self.view_token
 
         def work() -> None:
             try:
@@ -2799,16 +2812,21 @@ class ClaudeChatApp(App):
             except OSError as error:
                 stdout, stderr, code = "", str(error), 127
             try:
-                self.call_from_thread(self.shell_finished, line, command, stdout, stderr, code)
+                self.call_from_thread(self.shell_finished, line, command, stdout, stderr, code, token)
             except RuntimeError:
                 pass  # The interface closed meanwhile.
 
         threading.Thread(target=work, daemon=True).start()
 
-    def shell_finished(self, line: ToolLine, command: str, stdout: str, stderr: str, code: int) -> None:
+    def shell_finished(self, line: ToolLine, command: str, stdout: str, stderr: str, code: int,
+                       token: int | None = None) -> None:
         output = (stdout + ("\n" if stdout and stderr else "") + stderr).rstrip()
         line.finish({"content": output or f"exit code {code}", "is_error": code != 0,
                      "line_count": len(output.splitlines())})
+        if token is not None and token != self.view_token:
+            self.notify(f"`{command}` finished after you switched conversations; "
+                        "its output was not shared with Claude.", timeout=5)
+            return
         limit = 20_000
         self.shell_context.append(
             f"<bash-input>{command}</bash-input>\n<bash-stdout>{stdout[-limit:]}</bash-stdout>"
@@ -3017,11 +3035,15 @@ class ClaudeChatApp(App):
         except (RuntimeError, ValueError):
             pass  # The interface is already closed.
 
+    def worker_stderr(self, process: subprocess.Popen, line: str) -> None:
+        if process is self.state.process:  # Background sessions must not write here.
+            self.add_note(line, "tool")
+
     def read_errors(self, process: subprocess.Popen) -> None:
         try:
             for line in process.stderr:
                 if line.strip():
-                    self.call_from_thread(self.add_note, line.strip(), "tool")
+                    self.call_from_thread(self.worker_stderr, process, line.strip())
         except (RuntimeError, ValueError):
             pass
 
@@ -3044,7 +3066,7 @@ class ClaudeChatApp(App):
         if kind == "ui_action":
             self.show_agent_requested_view(event)
         elif kind in {"terminal_started", "terminal_output", "terminal_finished"}:
-            self.receive_terminal_event(event)
+            self.receive_terminal_event(event, process)
         elif kind == "command_catalog":
             self.command_catalog_ready = True
             if event.get("models"):
@@ -3135,6 +3157,9 @@ class ClaudeChatApp(App):
             if stream.get("type") == "message_start":
                 self.turn_tokens += self.message_tokens
                 self.message_tokens = 0
+                # A new response after a mid-turn message means Claude has read it.
+                self.injection_pending = False
+                self.reattached_mid_turn = False
             elif stream.get("type") == "message_delta":
                 tokens = (stream.get("usage") or {}).get("output_tokens")
                 if isinstance(tokens, int):
@@ -3150,8 +3175,16 @@ class ClaudeChatApp(App):
         elif kind == "assistant":
             if not self.busy:
                 self.begin_autonomous_reply()
-            for block in event.get("message", {}).get("content", []):
-                if isinstance(block, dict) and block.get("type") == "tool_use":
+            blocks = [block for block in event.get("message", {}).get("content", []) if isinstance(block, dict)]
+            full = "".join(block.get("text", "") for block in blocks if block.get("type") == "text")
+            if self.reattached_mid_turn and full and self.current_reply is not None \
+                    and not self.segment_is_placeholder and full.endswith(self.reply_text.strip()):
+                # Re-attached mid-message: show the whole message, not just its tail.
+                self.turn_text = self.turn_text[:len(self.turn_text) - len(self.reply_text)] + full
+                self.show_reply_text(full)
+                self.reattached_mid_turn = False
+            for block in blocks:
+                if block.get("type") == "tool_use":
                     self.add_tool_line(block)
         elif kind == "user":
             for block in event.get("message", {}).get("content", []):
@@ -3235,6 +3268,7 @@ class ClaudeChatApp(App):
         return (any(task.get("status") not in FINISHED_TASK_STATES
                     for task in self.background_tasks.values())
                 or any(run.get("status") in {"starting", "running"}
+                       and run.get("owner", self.state.process) is self.state.process
                        for run in self.terminal_runs.values()))
 
     def session_title(self, session_id: str | None) -> str:
@@ -3267,15 +3301,14 @@ class ClaudeChatApp(App):
             started_at=self._started_at, previous_process_total=self.previous_process_total,
             has_results=self.current_process_has_results, resumed=bool(self.initial_session),
             tasks=self.background_tasks, active_model=self.active_model,
-            queued=self.queued_prompts)
+            queued=self.queued_prompts, todos=self.todos, output_style=self.state.output_style,
+            restart_after_turn=self.restart_after_turn)
         self.background_runs.append(run)
         self.queued_prompts = []
-        self.injection_pending = False
-        self.interrupt_requested_at = None
+        self._generation += 1  # Timers armed for this session must not touch the next.
         self.state.process = None
         self.busy = False
         self.current_reply = None
-        self.restart_after_turn = False
         self.active_model = None
         self.background_tasks = {}
         sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
@@ -3304,7 +3337,7 @@ class ClaudeChatApp(App):
             if apply_task_event(run.tasks, event):
                 save_task_cache(run.session_id, run.tasks)
         elif kind in {"terminal_started", "terminal_output", "terminal_finished"}:
-            self.receive_terminal_event(event)
+            self.receive_terminal_event(event, run.process)
         elif kind in {"stream_event", "assistant"} and not run.busy:
             run.busy = True  # A follow-up turn after background work.
             run.started_at = time.monotonic()
@@ -3496,7 +3529,6 @@ class ClaudeChatApp(App):
             self.turn_text += "\n\n"  # A new block after tools: keep copies readable.
         segment = self.text_segment()
         self.segment_is_placeholder = False
-        self.injection_pending = False  # Claude is writing after the message.
         self.reply_text += chunk
         self.turn_text += chunk
         self._streamed = True
@@ -3589,7 +3621,7 @@ class ClaudeChatApp(App):
                 if process is self.state.process:
                     self.add_qa_note(question, None)
                 return
-            answer = core.parse_question_answer(value, question.get("options", []))
+            answer = value  # The dialog already returns labels or the typed text.
             answers[question["question"]] = answer
             if process is self.state.process:
                 self.add_qa_note(question, answer)
@@ -3667,6 +3699,7 @@ class ClaudeChatApp(App):
             self.update_status()
 
     def finish_error(self, message: str) -> None:
+        self.return_queue_to_prompt()
         self.busy = False
         self.injection_pending = False
         self.interrupt_requested_at = None
@@ -3688,7 +3721,7 @@ class ClaudeChatApp(App):
                 task["finished_at"] = now
                 changed = True
         for run in self.terminal_runs.values():
-            if run.get("status") in {"starting", "running"}:
+            if run.get("status") in {"starting", "running"} and run.get("owner", process) is process:
                 run["status"] = "interrupted"
         terminal_panel = next(iter(self.query(TerminalPanel)), None)
         if terminal_panel is not None and terminal_panel.is_mounted:
@@ -3724,30 +3757,45 @@ class ClaudeChatApp(App):
                 if stream and not stream.closed:
                     stream.close()
 
+    def return_queue_to_prompt(self) -> None:
+        """Stopping means "let me redirect": hand queued text back for editing."""
+        if not self.queued_prompts:
+            return
+        composer = self.query_one("#composer", Composer)
+        restored = "\n\n".join(prompt for prompt, _, _ in self.queued_prompts)
+        composer.load_text("\n\n".join(part for part in (restored, composer.text) if part))
+        self.queued_prompts.clear()
+        self.add_note("Queued messages returned to the prompt.")
+
+    def escape_interrupt(self) -> None:
+        """Esc interrupts cleanly but never escalates; Ctrl+C does that."""
+        if self.interrupt_requested_at is not None:
+            self.notify("Interrupting… press Ctrl+C to force-stop Claude.", timeout=3)
+        else:
+            self.action_cancel()
+
     def action_cancel(self) -> None:
         if not self.busy:
             self.action_quit()
             return
-        if self.queued_prompts:
-            # Stopping means "let me redirect": hand queued text back for editing.
-            composer = self.query_one("#composer", Composer)
-            restored = "\n\n".join(prompt for prompt, _, _ in self.queued_prompts)
-            composer.load_text("\n\n".join(part for part in (restored, composer.text) if part))
-            self.queued_prompts.clear()
-            self.add_note("Queued messages returned to the prompt.")
+        self.return_queue_to_prompt()
+        process = self.state.process
         if self.interrupt_requested_at is None and self.worker_request({"type": "interrupt"}):
             # A clean stop keeps the process, its background agents, and jobs alive.
             self.interrupt_requested_at = time.monotonic()
             self.add_note("Interrupting… press Ctrl+C again to force-stop Claude.")
             generation = self._generation
-            self.set_timer(5, lambda: self.force_interrupt(generation))
+            self.set_timer(5, lambda: self.force_interrupt(generation, process))
         else:
-            self.force_interrupt(self._generation)
+            self.force_interrupt(self._generation, process)
 
-    def force_interrupt(self, generation: int) -> None:
+    def force_interrupt(self, generation: int, process=None) -> None:
         """Stop the Claude process when a clean interrupt did not end the turn."""
         if not self.busy or generation != self._generation:
             return
+        if process is not None and process is not self.state.process:
+            return  # Another session is shown now; never stop it by mistake.
+        self.return_queue_to_prompt()
         self._generation += 1
         self.interrupt_requested_at = None
         self.injection_pending = False
@@ -3956,6 +4004,20 @@ class ClaudeChatApp(App):
             return False
         return True
 
+    def reset_session_view(self) -> None:
+        """Forget per-session state when another conversation is shown."""
+        self.return_queue_to_prompt()
+        self.shell_context = []
+        self.todos = []
+        self.pending_rewind = None
+        self.injection_pending = False
+        self.reattached_mid_turn = False
+        self.interrupt_requested_at = None
+        self.restart_after_turn = False
+        self.context_usage = None
+        self.active_model = None
+        self.view_token += 1
+
     def start_new_conversation(self, cwd: Path | None = None) -> None:
         """Start fresh, leaving a working session running in the background."""
         self.detach_current()
@@ -3965,9 +4027,7 @@ class ClaudeChatApp(App):
         self.state.effort = self.state.default_effort
         self.state.output_style = None
         self.initial_session = None
-        self.active_model = None
-        self.context_usage = None
-        self.restart_after_turn = False
+        self.reset_session_view()
         self.background_tasks = {}
         sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
         sidebar.tasks = self.background_tasks
@@ -3997,9 +4057,12 @@ class ClaudeChatApp(App):
             return
         self.detach_current()
         run = next((item for item in self.background_runs if item.session_id == session_id), None)
+        self.reset_session_view()
         if run is not None:
             self.background_runs.remove(run)
             self.queued_prompts = run.queued
+            self.todos = run.todos
+            self.restart_after_turn = run.restart_after_turn
         self.state.session_id = session_id
         self.clear_last_session_offer()
         if core.session_file(session_id):
@@ -4014,9 +4077,10 @@ class ClaudeChatApp(App):
                             saved.get("model", self.state.default_model))
         self.state.effort = (self.state.default_effort if self.state.effort_override and not run else
                              saved.get("effort", self.state.default_effort))
-        self.state.output_style = None if run else saved.get("output_style")
+        self.state.output_style = run.output_style if run else saved.get("output_style")
         self.save_current_settings()
-        self.initial_session = session_id
+        # A re-attached run keeps its own cost baseline rule.
+        self.initial_session = session_id if run is None or run.resumed else None
         self.active_model = run.active_model if run else None
         self.background_tasks = run.tasks if run else load_saved_tasks(core.session_file(session_id))
         sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
@@ -4029,7 +4093,6 @@ class ClaudeChatApp(App):
             self.state.cwd = Path(info.cwd)
         sidebar.set_root(self.state.cwd)
         self.prompt_history = core.load_prompt_history(self.state.cwd)
-        self.context_usage = None
         if run:
             # Reattach to the process that kept working in the background.
             self.state.process = run.process
@@ -4049,11 +4112,9 @@ class ClaudeChatApp(App):
         else:
             self.add_note(f"Session {session_id} · local history unavailable · {self.state.cwd}")
         if run and run.busy:
-            self.current_reply = self.add_message("assistant", "⠋ Still working…")
-            self.reply_text = ""
-            self._streamed = False
-            self._tools.clear()
+            self.start_reply("⠋ Still working…")
             self._started_at = run.started_at
+            self.reattached_mid_turn = True
             self.busy = True
         self.update_status()
         self.query_one("#composer", TextArea).focus()

@@ -26,7 +26,7 @@ from claude_api_chat import power
 from claude_api_chat.terminal_runner import TerminalRunner
 from claude_api_chat.browser_tools import Browser, server as browser_server
 from claude_api_chat.agent_worker import serialize
-from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ChoicePicker,
+from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ChoicePicker, QuestionScreen,
                                   ClaudeChatApp, Composer, ConversationScroll, CopyButton,
                                   SessionDetails, history, local_link_path, pasted_image_paths,
                                   shell_command)
@@ -1577,6 +1577,7 @@ for number, line in enumerate(prompts, 1):
             await pilot.press("ctrl+t")
             self.assertEqual(len(worker.stdin.getvalue().splitlines()), 2)
             self.assertEqual(str(app.query_one("#queue").label), "Queue 1")
+            app.receive_event(worker, {"type": "stream_event", "event": {"type": "message_start"}})
             app.receive_event(worker, {"type": "stream_event", "event": {
                 "delta": {"type": "text_delta", "text": "Both done."}}})
             app.receive_event(worker, {"type": "result", "result": "Both done.", "total_cost_usd": 0.01})
@@ -2171,6 +2172,77 @@ for number, line in enumerate(prompts, 1):
                 self.assertEqual(app.state.output_style, "Concise")
                 self.assertIn("--output-style", core.worker_command(app.state))
                 self.assertEqual(core.load_session_settings(app.state.session_id)["output_style"], "Concise")
+                app.state.process = None
+                app.action_quit()
+
+    async def test_review_fixes_keep_sessions_and_answers_apart(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(120, 34)) as pilot:
+            await pilot.pause()
+            composer = app.query_one("#composer")
+            # Numeric labels are sent as chosen, not remapped to option numbers.
+            answers = []
+            app.push_screen(QuestionScreen({"question": "Replicas?", "options": [
+                {"label": "2"}, {"label": "4"}, {"label": "8"}]}), answers.append)
+            await pilot.pause()
+            await pilot.press("1")
+            await pilot.pause()
+            self.assertEqual(answers, ["2"])
+            # A crash hands queued prompts back instead of sending them elsewhere later.
+            worker = FakeWorker()
+            app.state.process = worker
+            composer.insert("long job")
+            app.action_send()
+            composer.insert("follow-up")
+            app.action_queue()
+            app.finish_error("Claude stopped before completing the response.")
+            self.assertEqual(app.queued_prompts, [])
+            self.assertEqual(composer.text, "follow-up")
+            composer.clear()
+            # Shell output and the plan belong to the conversation they came from.
+            app.shell_context = ["<bash-input>ls</bash-input>"]
+            app.todos = [{"content": "Old plan", "status": "pending"}]
+            app.command("/new")
+            self.assertEqual((app.shell_context, app.todos), ([], []))
+            # Esc never escalates an interrupt to a force-stop.
+            worker = FakeWorker()
+            app.state.process = worker
+            composer.insert("again")
+            app.action_send()
+            await pilot.press("escape")
+            await pilot.press("escape")
+            self.assertFalse(worker.stopped)
+            self.assertEqual(sum('"interrupt"' in line for line in worker.stdin.getvalue().splitlines()), 1)
+            app.state.process = None
+            app.busy = False
+            app.action_quit()
+
+    async def test_reattached_session_starts_a_clean_reply(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(core, "SESSION_MODES", Path(root)):
+            first, second = str(uuid.uuid4()), str(uuid.uuid4())
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(120, 34)) as pilot:
+                await pilot.pause()
+                worker = FakeWorker()
+                app.state.process, app.state.session_id = worker, first
+                app.state.output_style = "Concise"
+                app.query_one("#composer").insert("work")
+                app.action_send()
+                app.receive_event(worker, {"type": "stream_event", "event": {
+                    "delta": {"type": "text_delta", "text": "Partial A"}}})
+                app.open_session(second)
+                app.turn_text = "B reply"
+                app.open_session(first)
+                self.assertEqual(app.state.output_style, "Concise")
+                self.assertEqual(app.turn_text, "")
+                app.receive_event(worker, {"type": "stream_event", "event": {
+                    "delta": {"type": "text_delta", "text": " and more"}}})
+                app.receive_event(worker, {"type": "assistant", "message": {"content": [
+                    {"type": "text", "text": "Partial A and more"}]}})
+                self.assertEqual(app.turn_text, "Partial A and more")
+                app.receive_event(worker, {"type": "result", "result": "Partial A and more",
+                                           "total_cost_usd": 0.01})
+                self.assertEqual(app.last_response, "Partial A and more")
                 app.state.process = None
                 app.action_quit()
 
