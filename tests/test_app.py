@@ -2271,8 +2271,11 @@ for number, line in enumerate(prompts, 1):
                     app.action_send()
                     app.receive_event(worker, {"type": "result", "result": "ok", "total_cost_usd": cost})
                 footers = [str(note.render()) for note in app.query(".turn-footer .cost")]
-                self.assertIn("$0.0200 · $0.0200 in this session today", footers[0])
-                self.assertIn("$0.0300 · $0.0500 in this session today", footers[1])
+                self.assertIn("$0.0200 · $0.0200 in this session · $0.0200 today", footers[0])
+                self.assertIn("$0.0300 · $0.0500 in this session · $0.0500 today", footers[1])
+                with patch.object(app, "add_billing_note") as note:
+                    app.command("/cost")
+                self.assertIn("This session: $0.0500 in total, $0.0500 today", note.call_args.args[0])
                 status = str(app.query_one("#status").render())
                 self.assertIn("spent here $0.0500", status)
                 self.assertIn("today $0.5500", status)

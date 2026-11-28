@@ -3249,14 +3249,15 @@ class ClaudeChatApp(App):
                 delta = turn_cost(self.previous_process_total, cost, bool(self.initial_session))
                 self.previous_process_total = cost
                 self.current_process_has_results = True
+                # Claude Code's total is cumulative since the session began, across resumes.
                 if delta is not None:
                     self.count_spend(self.state.session_id, delta)
                     session_today = self.spent_today_by_session.get(self.state.session_id or "", delta)
-                    parts.append(f"${delta:.4f} · ${session_today:.4f} in this session today")
+                    parts.append(f"${delta:.4f} · ${cost:.4f} in this session · ${session_today:.4f} today")
                     if self.starting_balance is not None:
                         parts.append(f"~${self.starting_balance - self.tool_spend:.4f} left")
                 else:
-                    parts.append(f"session total ${cost:.4f}")
+                    parts.append(f"${cost:.4f} in this session")
             # One quiet line per response, with a copy button for that answer.
             self.add_turn_footer("◈ " + "  ·  ".join(parts), self.turn_text)
             self.worker_request({"type": "context_usage"})
@@ -4009,9 +4010,12 @@ class ClaudeChatApp(App):
                 return True
             self.start_new_conversation(path)
         elif command == "/cost":
-            session_today = self.spent_today_by_session.get(self.state.session_id or "", 0.0)
-            prefix = (f"This session today: ${session_today:.4f} · all sessions today: "
-                      f"${self.spent_today:.4f} · this window: ${self.tool_spend:.4f}")
+            session_id = self.state.session_id or ""
+            session_today = self.spent_today_by_session.get(session_id, 0.0)
+            session_total = (self.previous_process_total if self.previous_process_total is not None else
+                             core.session_cost_total(session_id) if session_id else None) or 0.0
+            prefix = (f"This session: ${session_total:.4f} in total, ${session_today:.4f} today · "
+                      f"all sessions today: ${self.spent_today:.4f} · this window: ${self.tool_spend:.4f}")
             if self.starting_balance is not None:
                 self.add_note(prefix +
                               f" · estimated remaining: ${self.starting_balance - self.tool_spend:.4f}")
