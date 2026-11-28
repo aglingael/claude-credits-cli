@@ -1401,6 +1401,7 @@ class ClaudeChatApp(App):
     .user-message { background: #302d2a; padding: 0 1; }
     .user-message MarkdownParagraph { margin: 0; }
     .assistant-message { background: transparent; }
+    .assistant-message.after-tools { margin-top: 1; }
     .message { link-color: #d9a28c; link-style: underline; }
     .tool { width: 100%; max-width: 132; color: #a99e96; padding-left: 1; height: auto; }
     .cost { width: 100%; max-width: 132; color: #d4a66a; padding-left: 1; height: auto; }
@@ -3422,13 +3423,17 @@ class ClaudeChatApp(App):
             if not in_claude_turn:
                 area.mount(Static("Claude", classes="speaker assistant-label"))
                 in_claude_turn = True
+            previous = area.children[-1] if area.children else None
             if item[0] == "tool":
                 line = ToolLine(item[1], self.state.cwd)
+                line.set_class(isinstance(previous, ChatMarkdown), "after-text")
                 if item[2] is not None:
                     line.finish(item[2])
                 area.mount(line)
             else:
-                area.mount(ChatMarkdown(item[1], classes="message assistant-message", open_links=False))
+                area.mount(ChatMarkdown(item[1], classes="message assistant-message"
+                                        + (" after-tools" if isinstance(previous, ToolLine) else ""),
+                                        open_links=False))
         self.scroll_if_following()
 
     def action_jump_latest(self) -> None:
@@ -3463,6 +3468,8 @@ class ClaudeChatApp(App):
         activity = next(iter(self.query("#activity")), None)
         if activity is None:  # Screen still mounting or already closing.
             return
+        for line in self._tool_lines.values():
+            line.tick()
         if not self.busy:
             if activity.has_class("visible"):
                 activity.remove_class("visible")
@@ -3527,8 +3534,11 @@ class ClaudeChatApp(App):
 
     def text_segment(self) -> ChatMarkdown:
         if self.current_reply is None:
-            self.current_reply = ChatMarkdown(" ", classes="message assistant-message", open_links=False)
-            self.query_one("#conversation", VerticalScroll).mount(self.current_reply)
+            area = self.query_one("#conversation", VerticalScroll)
+            after_tools = bool(area.children) and isinstance(area.children[-1], ToolLine)
+            self.current_reply = ChatMarkdown(" ", classes="message assistant-message"
+                                              + (" after-tools" if after_tools else ""), open_links=False)
+            area.mount(self.current_reply)
             self.reply_text = ""
         return self.current_reply
 
@@ -3577,6 +3587,8 @@ class ClaudeChatApp(App):
         if tool_id and tool_id in self._tool_lines:
             return
         self.finish_thinking()
+        after_text = (self.current_reply is not None and not self.segment_is_placeholder
+                      and bool(self.reply_text.strip()))
         self.close_segment()
         if tool_id:
             self._tools[tool_id] = block.get("name", "tool")
@@ -3586,6 +3598,7 @@ class ClaudeChatApp(App):
             self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
             self.update_status()
         line = ToolLine(block, self.state.cwd)
+        line.set_class(after_text, "after-text")  # A breath between prose and tool calls.
         self.query_one("#conversation", VerticalScroll).mount(line)
         if tool_id:
             self._tool_lines[tool_id] = line
@@ -3697,6 +3710,8 @@ class ClaudeChatApp(App):
         if shown:  # Notes belong to the conversation on screen.
             if answers is not None:
                 return  # Each answer is already shown beside its question.
+            if allowed and not always_tool:
+                return  # The tool line itself shows what happened next.
             self.add_note((f"✓ Always allow {always_tool} in this project" if always_tool else
                            "✓ Action allowed" if allowed else
                            f"✗ Denied · told Claude: {message}" if message else "✗ Action denied"))

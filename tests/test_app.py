@@ -31,7 +31,7 @@ from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ChoiceP
                                   SessionDetails, history, local_link_path, pasted_image_paths,
                                   shell_command)
 from claude_api_chat.integration_views import McpPanel, SkillsPanel, TerminalPanel
-from claude_api_chat.transcript import ToolLine, history_items, result_summary
+from claude_api_chat.transcript import ToolLine, history_items, result_rows, result_summary, tool_parts
 from claude_api_chat.workspace_views import (FilePanel, TaskPanel, WorkspaceSidebar,
                                               load_saved_tasks, save_task_cache, task_duration,
                                               short_task_description, task_kind)
@@ -1843,7 +1843,8 @@ for number, line in enumerate(prompts, 1):
             app.receive_event(worker, {"type": "assistant", "message": {"content": [
                 {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "make test"}}]}})
             app.receive_event(worker, {"type": "user", "message": {"content": [
-                {"type": "tool_result", "tool_use_id": "b1", "content": "ok\n3 passed"}]}})
+                {"type": "tool_result", "tool_use_id": "b1",
+                 "content": "collecting\nmodule a ok\nmodule b ok\nmodule c ok\n3 passed"}]}})
             app.receive_event(worker, {"type": "result", "result": "Done.", "total_cost_usd": 0.01})
             self.assertEqual(json.loads(worker.stdin.getvalue().splitlines()[-1]), {"type": "context_usage"})
             app.receive_event(worker, {"type": "context_usage", "percentage": 84.2,
@@ -1851,6 +1852,10 @@ for number, line in enumerate(prompts, 1):
             self.assertIn("⚠ ctx 84%", str(app.query_one("#status").render()))
             line = app.query_one(ToolLine)
             await pilot.pause()
+            # A short preview first; the rest on click.
+            self.assertIn("module b ok", str(line.render()))
+            self.assertIn("+2 lines · click to expand", str(line.render()))
+            self.assertNotIn("3 passed", str(line.render()))
             await pilot.click(line)
             await pilot.pause()
             self.assertIn("3 passed", str(line.render()))
@@ -2273,6 +2278,28 @@ for number, line in enumerate(prompts, 1):
                 self.assertIn("today $0.5500", status)
                 app.state.process = None
                 app.action_quit()
+
+    def test_tool_lines_name_arguments_and_preview_results(self):
+        cwd = Path.cwd()
+        self.assertEqual(tool_parts({"name": "Grep", "input": {"pattern": "def add", "path": "src"}}, cwd),
+                         ("Search", '"def add" in src', ""))
+        self.assertEqual(tool_parts({"name": "Grep", "input": {"pattern": "x", "path": str(cwd)}}, cwd),
+                         ("Search", '"x"', ""))
+        rows, _ = result_rows({"name": "Grep"}, {"content": "<tool_use_error>Error: no tool</tool_use_error>",
+                                                 "is_error": True})
+        self.assertEqual(str(rows[0]), "Error: no tool")
+        self.assertEqual(tool_parts({"name": "Task", "input": {"subagent_type": "Explore",
+                                                               "description": "Find the bug"}}, cwd),
+                         ("Explore", "Find the bug", "agent"))
+        self.assertEqual(tool_parts({"name": "mcp__browser__open", "input": {"url": "https://x.test"}}, cwd),
+                         ("browser · open", "https://x.test", "MCP"))
+        failing = {"content": "F..\nFAILURES\ntest_sub failed\n1 failed, 2 passed", "is_error": True}
+        rows, more = result_rows({"name": "Bash"}, failing)
+        self.assertEqual([str(row) for row in rows][:3], ["FAILURES", "test_sub failed", "1 failed, 2 passed"])
+        self.assertTrue(more)
+        edit = {"name": "Edit", "input": {"old_string": "a - b", "new_string": "a + b"}}
+        rows, _ = result_rows(edit, {"content": "updated"})
+        self.assertEqual([str(row) for row in rows], ["Updated · +1 −1 lines", "- a - b", "+ a + b"])
 
 
 class FakeWorker:

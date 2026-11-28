@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 
 from rich.text import Text
 from textual import events
@@ -35,32 +36,68 @@ def tool_target(block: dict, cwd: Path) -> Path | None:
     return path if path.is_absolute() else cwd / path
 
 
-def tool_label(block: dict, cwd: Path) -> str:
-    if block.get("name") == "TodoWrite":
-        return "Update plan"
-    name = tool_name(str(block.get("name") or "tool"))
+def short(value: str, limit: int = 100) -> str:
+    value = " ".join(str(value).split())
+    return value if len(value) <= limit else value[:limit - 1] + "…"
+
+
+def relative_place(value, cwd: Path) -> str | None:
+    """A searched path relative to the project; None when it is the project itself."""
+    if not value:
+        return None
+    try:
+        path = Path(str(value)).expanduser().resolve()
+        base = cwd.resolve()
+        if path == base:
+            return None
+        return str(path.relative_to(base))
+    except (ValueError, OSError):
+        return core.display_path(value)
+
+
+def tool_parts(block: dict, cwd: Path) -> tuple[str, str, str]:
+    """A tool call as (name, arguments, tag), the way Claude Code labels it."""
+    name = str(block.get("name") or "tool")
+    tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+    if name == "TodoWrite":
+        return "Update plan", "", ""
+    if name.startswith("mcp__"):
+        server, _, tool = name[5:].partition("__")
+        return (f"{server} · {tool}" if tool else server), short(core.tool_summary(block)), "MCP"
+    if name in {"Task", "Agent"}:
+        return (str(tool_input.get("subagent_type") or "Agent"),
+                short(tool_input.get("description") or ""), "agent")
+    if name == "Grep":
+        where = relative_place(tool_input.get("path"), cwd) or tool_input.get("glob")
+        return "Search", short(f'"{tool_input.get("pattern", "")}"' + (f" in {where}" if where else "")), ""
+    if name == "Glob":
+        where = relative_place(tool_input.get("path"), cwd)
+        return "Glob", short(str(tool_input.get("pattern", "")) + (f" in {where}" if where else "")), ""
     target = tool_target(block, cwd)
     if target is not None:
         try:
-            detail = str(target.relative_to(cwd))
+            return name, str(target.relative_to(cwd)), ""
         except ValueError:
-            detail = core.display_path(target)
-    elif block.get("name") == "Bash" and isinstance((block.get("input") or {}).get("command"), str):
+            return name, core.display_path(target), ""
+    if name in {"Bash", "Shell"} and isinstance(tool_input.get("command"), str):
         # Like Claude Code: show the command itself, not its description.
-        command = " ".join(block["input"]["command"].split())
-        detail = command[:100] + ("…" if len(command) > 100 else "")
-    else:
-        detail = core.tool_summary(block)
-    return f"{name}({detail})" if detail else name
+        return name, short(tool_input["command"]), ""
+    return name, short(core.tool_summary(block)), ""
+
+
+def tool_label(block: dict, cwd: Path) -> str:
+    name, args, _ = tool_parts(block, cwd)
+    return f"{name}({args})" if args else name
 
 
 def result_text(content) -> str:
-    if isinstance(content, str):
-        return content
     if isinstance(content, list):
-        return "\n".join(item.get("text", "") for item in content
-                         if isinstance(item, dict) and isinstance(item.get("text"), str))
-    return ""
+        content = "\n".join(item.get("text", "") for item in content
+                            if isinstance(item, dict) and isinstance(item.get("text"), str))
+    if not isinstance(content, str):
+        return ""
+    # Claude Code wraps tool errors in markup meant for the model, not for people.
+    return re.sub(r"</?tool_use_error>", "", content)
 
 
 def changed_lines(old: str, new: str) -> tuple[int, int]:
@@ -124,10 +161,10 @@ def tool_details(block: dict, result: dict | None) -> list[Text]:
         for edit in edits if isinstance(edits, list) else []:
             if not isinstance(edit, dict):
                 continue
-            rows += [Text(f"- {line}", style="#c76d65") for line in str(edit.get("old_string", "")).splitlines()]
-            rows += [Text(f"+ {line}", style="#8ba98b") for line in str(edit.get("new_string", "")).splitlines()]
+            rows += [Text(f"- {line}", style="#e8a39b on #3a2422") for line in str(edit.get("old_string", "")).splitlines()]
+            rows += [Text(f"+ {line}", style="#a9d1a6 on #1f3324") for line in str(edit.get("new_string", "")).splitlines()]
     elif name == "Write":
-        rows = [Text(f"+ {line}", style="#8ba98b") for line in str(tool_input.get("content", "")).splitlines()]
+        rows = [Text(f"+ {line}", style="#a9d1a6 on #1f3324") for line in str(tool_input.get("content", "")).splitlines()]
     elif name != "Read" and result is not None:
         rows = [Text(line, style="#c76d65" if result.get("is_error") else "#b7aaa1")
                 for line in result_text(result.get("content")).rstrip().splitlines()]
@@ -139,10 +176,44 @@ def tool_details(block: dict, result: dict | None) -> list[Text]:
     return rows
 
 
-class ToolLine(Static):
-    """One tool call: running, then finished with a one-line result.
+# Tools whose result is a status ("Read 12 lines"); the others show their output.
+SUMMARY_TOOLS = {"Read", "Edit", "MultiEdit", "Write", "NotebookEdit", "TodoWrite"}
+PREVIEW_LINES = 3
+DIFF_PREVIEW_LINES = 6
+SPINNER_MARKS = "◐◓◑◒"
 
-    Clicking reveals details (diff or output) or, for a file read, previews it.
+
+def result_rows(block: dict, result: dict, expanded: bool = False) -> tuple[list[Text], bool]:
+    """Lines shown under a finished tool, and whether a click would show more."""
+    name = block.get("name")
+    error = bool(result.get("is_error"))
+    if name in SUMMARY_TOOLS and not error:
+        rows = [Text(result_summary(block, result), style="#a99e96")]
+        details = tool_details(block, result)
+        limit = len(details) if expanded else DIFF_PREVIEW_LINES if name in {"Edit", "MultiEdit"} else \
+            PREVIEW_LINES if name == "Write" else 0
+        shown = details[:limit]
+        rows += shown
+        hidden = len(details) - len(shown)
+    else:
+        output = [line for line in result_text(result.get("content")).rstrip().splitlines() if line.strip()]
+        if not output:
+            return [Text(result_summary(block, result), style="#c76d65" if error else "#a99e96")], False
+        limit = MAX_DETAIL_LINES if expanded else PREVIEW_LINES
+        # A failure's useful part (the error, the test summary) is usually at the end.
+        shown = output[-limit:] if error else output[:limit]
+        rows = [Text(short(line, 160), style="#c76d65" if error else "#b7aaa1") for line in shown]
+        total = result.get("line_count") or len(output)
+        hidden = max(0, total - len(shown))
+    if hidden and not expanded:
+        rows.append(Text(f"… +{hidden} lines · click to expand", style="italic #6f6660"))
+    return rows, bool(hidden) or expanded
+
+
+class ToolLine(Static):
+    """One tool call: running, then finished with a short preview of its result.
+
+    Clicking expands the full output or diff or, for a file read, previews it.
     """
 
     DEFAULT_CSS = """
@@ -153,33 +224,45 @@ class ToolLine(Static):
     def __init__(self, block: dict, cwd: Path) -> None:
         self.block = block
         self.label = tool_label(block, cwd)
+        self.title, self.args, self.tag = tool_parts(block, cwd)
         self.path = tool_target(block, cwd)
         self.summary = ""
         self.state = "running"
         self.result: dict | None = None
         self.expanded = False
+        self.expandable = False
+        self.frame = 0
         super().__init__(self.describe())
         self.refresh_hint()
 
     def refresh_hint(self) -> None:
-        has_details = bool(tool_details(self.block, self.result))
-        self.set_class(has_details or self.path is not None, "clickable")
-        self.tooltip = ("Click to show or hide details" if has_details else
-                        f"Click to preview {self.path}" if self.path else None)
+        self.set_class(self.expandable or self.path is not None, "clickable")
+        self.tooltip = ("Click to collapse" if self.expanded else "Click to show everything"
+                        if self.expandable else f"Click to preview {self.path}" if self.path else None)
 
     def describe(self) -> Text:
-        mark, style = {"running": ("○", "#a99e96"), "done": ("●", "#8ba98b"),
-                       "error": ("●", "#c76d65")}[self.state]
-        line = Text.assemble((mark + " ", style), (self.label, "bold #d6cbc3" if self.state != "running"
-                                                    else "#d6cbc3"))
-        if self.summary:
-            line.append("\n  ⎿  ", style="#6f6660")
-            line.append(self.summary, style="#c76d65" if self.state == "error" else "#a99e96")
-        if self.expanded:
-            for row in tool_details(self.block, self.result):
-                line.append("\n     ")
+        mark, style = {"running": (SPINNER_MARKS[self.frame % len(SPINNER_MARKS)], "#e0b875"),
+                       "done": ("●", "#8ba98b"), "error": ("●", "#c76d65")}[self.state]
+        line = Text.assemble((mark + " ", style),
+                             (self.title, "bold #f4eee8" if self.state != "running" else "bold #d6cbc3"))
+        if self.args:
+            line.append("(", style="#6f6660")
+            line.append(self.args, style="#b7aaa1")
+            line.append(")", style="#6f6660")
+        if self.tag:
+            line.append(f"  {self.tag}", style="italic #6f6660")
+        if self.result is not None:
+            rows, self.expandable = result_rows(self.block, self.result, self.expanded)
+            for index, row in enumerate(rows):
+                line.append("\n  ⎿  " if index == 0 else "\n     ", style="#6f6660")
                 line.append_text(row)
         return line
+
+    def tick(self) -> None:
+        """Animate the mark while the tool runs."""
+        if self.state == "running":
+            self.frame += 1
+            self.update(self.describe())
 
     def finish(self, result: dict) -> None:
         self.state = "error" if result.get("is_error") else "done"
@@ -189,9 +272,10 @@ class ToolLine(Static):
         self.refresh_hint()
 
     def on_click(self, event: events.Click) -> None:
-        if tool_details(self.block, self.result):
+        if self.expandable:
             self.expanded = not self.expanded
             self.update(self.describe())
+            self.refresh_hint()
             event.stop()
         elif self.path and self.path.is_file():
             self.app.open_project_file(self.path)
