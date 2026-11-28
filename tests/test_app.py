@@ -1973,7 +1973,7 @@ for number, line in enumerate(prompts, 1):
                     app.state.session_id = session_id
                     with patch.object(app, "copy_selected") as copied:
                         app.command("/export notes.md")
-                    exported = (Path(root) / "notes.md").read_text()
+                    exported = (Path(root) / "notes.md").read_text(encoding="utf-8")
                     self.assertIn("## You\n\nShip it", exported)
                     self.assertIn("- `Bash(make)` → built", exported)
                     self.assertIn("Shipped.", exported)
