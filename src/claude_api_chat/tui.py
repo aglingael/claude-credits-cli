@@ -1131,6 +1131,8 @@ class ClaudeChatApp(App):
                 status, output = capture(arguments, self.state.cwd)
             self.add_note(output or f"MCP command exited with status {status}.",
                           "tool" if status == 0 else "cost")
+            if status != 0:
+                self.notify((output or "MCP command failed.")[:240], severity="error")
             if status == 0 and arguments[0] not in {"list", "get"}:
                 self.close_process()
         except (OSError, ValueError) as error:
@@ -1541,6 +1543,7 @@ class ClaudeChatApp(App):
             self.add_note(f"Task {event.get('task_id', '?')}: {event.get('error', 'unknown error')}", "cost")
         elif kind == "mcp_error":
             self.add_note(f"MCP: {event.get('error', 'unknown error')}", "cost")
+            self.notify(str(event.get("error", "MCP connection failed"))[:240], severity="error")
         elif kind == "mcp_status":
             servers = event.get("servers", [])
             self.mcp_servers = servers
