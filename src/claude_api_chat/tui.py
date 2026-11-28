@@ -970,7 +970,7 @@ class ClaudeChatApp(App):
         sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
         if sidebar.mode == "tasks" and sidebar.has_class("visible"):
             sidebar.refresh_tasks()
-        if isinstance(self.screen, TaskPanel):
+        if isinstance(self.screen, TaskPanel) and self.screen.query("#task-list"):
             self.screen.refresh_tasks()
 
     def on_resize(self, event: events.Resize) -> None:
@@ -1728,7 +1728,7 @@ class ClaudeChatApp(App):
                 save_task_cache(self.state.session_id, self.background_tasks)
                 self.update_status()
                 self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
-                if isinstance(self.screen, TaskPanel):
+                if isinstance(self.screen, TaskPanel) and self.screen.query("#task-list"):
                     self.screen.refresh_tasks()
         elif kind == "task_error":
             self.add_note(f"Task {event.get('task_id', '?')}: {event.get('error', 'unknown error')}", "cost")
