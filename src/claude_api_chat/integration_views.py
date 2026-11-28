@@ -11,7 +11,7 @@ import threading
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
@@ -26,7 +26,7 @@ class McpPanel(ModalScreen[tuple[str, str | None] | None]):
     #mcp-list > .option-list--option-highlighted { background: #704b3e; color: #fff4eb; text-style: bold; }
     #mcp-detail { height: 5; color: #c9beb5; margin: 1 0; }
     .mcp-buttons { height: auto; }
-    .mcp-buttons Button { margin: 0 1 1 0; min-width: 12; }
+    .mcp-buttons Button { margin: 0 1 1 0; min-width: 8; }
     """
 
     def __init__(self, servers: list[dict] | None = None):
@@ -35,17 +35,17 @@ class McpPanel(ModalScreen[tuple[str, str | None] | None]):
         self.selected: str | None = None
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="mcp-card"):
+        with VerticalScroll(id="mcp-card"):
             yield Label("MCP CONNECTORS  ·  ↑↓ select · Tab actions · Esc close")
             yield Static("Loading connection status…", id="mcp-count")
             yield OptionList(id="mcp-list")
             yield Static(id="mcp-detail")
             with Horizontal(classes="mcp-buttons"):
                 yield Button("Add URL", id="add-url", variant="primary")
-                yield Button("Add command", id="add-command")
+                yield Button("Add cmd", id="add-command")
                 yield Button("OAuth login", id="login")
                 yield Button("Reconnect", id="reconnect")
-                yield Button("Disable/Enable", id="toggle")
+                yield Button("Disable", id="toggle")
             with Horizontal(classes="mcp-buttons"):
                 yield Button("Logout", id="logout")
                 yield Button("Remove", id="remove")
@@ -54,8 +54,20 @@ class McpPanel(ModalScreen[tuple[str, str | None] | None]):
                 yield Button("Close", id="close")
 
     def on_mount(self) -> None:
+        self.fit_height()
         self.set_servers(self.servers)
         self.query_one("#mcp-list", OptionList).focus()
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.fit_height()
+
+    def fit_height(self) -> None:
+        height = self.app.size.height
+        list_height, detail_height = ((9, 5) if height >= 40 else
+                                      (6, 4) if height >= 28 else
+                                      (4, 3) if height >= 24 else (3, 2))
+        self.query_one("#mcp-list", OptionList).styles.height = list_height
+        self.query_one("#mcp-detail", Static).styles.height = detail_height
 
     def set_servers(self, servers: list[dict]) -> None:
         self.servers = servers
@@ -91,6 +103,8 @@ class McpPanel(ModalScreen[tuple[str, str | None] | None]):
         if not item:
             return
         built_in = item.get("scope") in {"built-in", "dynamic"} and item.get("name") == "browser"
+        self.query_one("#toggle", Button).label = ("Enable" if item.get("status") == "disabled"
+                                                   else "Disable")
         for action in ("login", "logout", "remove"):
             self.query_one(f"#{action}", Button).disabled = built_in
         tools = item.get("tools", [])

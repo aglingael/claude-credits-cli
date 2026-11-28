@@ -228,6 +228,22 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                                              "https://example.com/mcp"])
             app.action_quit()
 
+    async def test_mcp_panel_buttons_fit_small_terminal(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(80, 24)) as pilot:
+            with patch.object(app, "request_mcp_status"):
+                app.action_mcp()
+                await pilot.pause()
+                app.screen.set_servers([{"name": "example", "status": "connected", "scope": "user",
+                                        "tools": []}])
+                await pilot.pause()
+                card = app.screen.query_one("#mcp-card").region
+                for button in app.screen.query("Button"):
+                    self.assertGreaterEqual(button.region.x, card.x)
+                    self.assertLessEqual(button.region.right, card.right)
+                    self.assertLessEqual(button.region.bottom, card.bottom)
+            app.action_quit()
+
     async def test_integrated_terminal_runs_command(self):
         app = ClaudeChatApp(args())
         async with app.run_test(size=(100, 35)) as pilot:
