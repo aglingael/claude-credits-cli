@@ -18,6 +18,8 @@ from claude_agent_sdk.types import (AssistantMessage, ResultMessage, StreamEvent
                                     TaskProgressMessage, TaskNotificationMessage,
                                     TaskUpdatedMessage)
 
+from .browser_tools import BROWSER_TOOLS, Browser, server as browser_server
+
 
 def emit(event: dict) -> None:
     print(json.dumps(event, ensure_ascii=False, default=str), flush=True)
@@ -74,6 +76,7 @@ def serialize(message) -> dict | None:
 
 
 async def run(args) -> None:
+    browser = Browser()
     next_request_id = 0
     requests: asyncio.Queue[dict | None] = asyncio.Queue()
     permission_waiters: dict[int, asyncio.Future] = {}
@@ -107,6 +110,8 @@ async def run(args) -> None:
         tools={"type": "preset", "preset": "claude_code"},
         system_prompt={"type": "preset", "preset": "claude_code"},
         setting_sources=["user", "project", "local"],
+        skills="all",
+        mcp_servers={"browser": browser_server(browser)},
         permission_mode="default" if args.permission_mode == "manual" else args.permission_mode,
         can_use_tool=can_use_tool,
         resume=args.resume,
@@ -140,6 +145,29 @@ async def run(args) -> None:
                     except Exception as error:
                         emit({"type": "task_error", "task_id": request.get("task_id"),
                               "error": str(error)})
+                elif request.get("type") in {"mcp_status", "mcp_reconnect", "mcp_toggle"}:
+                    try:
+                        if request["type"] == "mcp_reconnect":
+                            await client.reconnect_mcp_server(request["name"])
+                        elif request["type"] == "mcp_toggle":
+                            await client.toggle_mcp_server(request["name"], bool(request["enabled"]))
+                        status = await client.get_mcp_status()
+                        found = any(item.get("name") == "browser" for item in status.get("mcpServers", []))
+                        if not found:
+                            status.setdefault("mcpServers", []).append({
+                                "name": "browser", "status": "ready", "scope": "built-in",
+                                "tools": [{"name": name, "description": description}
+                                          for name, description in BROWSER_TOOLS]})
+                        emit({"type": "mcp_status", "tool_detail": request.get("tool_detail"), "servers": [
+                            {"name": item.get("name"), "status": item.get("status"),
+                             "scope": item.get("scope"), "error": item.get("error"),
+                             "tools": [{"name": tool.get("name"),
+                                        "description": tool.get("description") or
+                                        dict(BROWSER_TOOLS).get(tool.get("name"), "")}
+                                       for tool in item.get("tools", [])]}
+                            for item in status.get("mcpServers", [])]})
+                    except Exception as error:
+                        emit({"type": "mcp_error", "error": str(error)})
                 else:
                     await requests.put(request)
             input_closed = True
@@ -187,6 +215,7 @@ async def run(args) -> None:
                 stream_task.cancel()
             await asyncio.gather(input_task, *( [stream_task] if stream_task else []),
                                  return_exceptions=True)
+            await browser.close()
 
 
 def main() -> int:

@@ -190,6 +190,8 @@ class ActionHub(ModalScreen[str | None]):
         ("slash", "Commands · Browse all", "Browse Claude and local slash commands"),
         ("tasks", "Tasks · Background work", "Inspect running tasks and agents"),
         ("files", "Files · Project explorer", "Browse local files and preview source code"),
+        ("mcp", "Connectors · MCP servers", "Show connection status and available tools"),
+        ("skills", "Skills · Installed", "Browse available user and project skills"),
         ("refresh-commands", "Commands · Refresh", "Reload commands for this project"),
         ("cost", "Usage · Cost and balance", "Show tracked spending and balance estimate"),
         ("model", "Settings · Model", "Set the model with /model"),
@@ -760,6 +762,8 @@ class ClaudeChatApp(App):
         "/agents": "Inspect background agents",
         "/files": "Explore local project files and generated outputs",
         "/artifacts": "Explain Claude.ai artifacts and local outputs",
+        "/mcp": "Inspect, reconnect, and authenticate MCP connectors",
+        "/skills": "List installed Claude Code skills",
     }
     CLAUDE_HELP = {
         "/compact": "Summarize the conversation to free context",
@@ -767,7 +771,6 @@ class ClaudeChatApp(App):
         "/init": "Create project guidance for Claude",
         "/review": "Review code changes",
         "/memory": "Edit Claude memory files",
-        "/mcp": "Manage MCP connections",
         "/permissions": "Manage tool permissions",
         "/plan": "Enter planning mode",
         "/status": "Show Claude session status",
@@ -954,6 +957,10 @@ class ClaudeChatApp(App):
             self.action_tasks()
         elif action == "files":
             self.action_files()
+        elif action == "mcp":
+            self.command("/mcp")
+        elif action == "skills":
+            self.command("/skills")
         elif action == "refresh-commands":
             self.close_process()
             self.reload_command_catalog()
@@ -1331,6 +1338,30 @@ class ClaudeChatApp(App):
                     self.screen.refresh_tasks()
         elif kind == "task_error":
             self.add_note(f"Task {event.get('task_id', '?')}: {event.get('error', 'unknown error')}", "cost")
+        elif kind == "mcp_error":
+            self.add_note(f"MCP: {event.get('error', 'unknown error')}", "cost")
+        elif kind == "mcp_status":
+            servers = event.get("servers", [])
+            detail = event.get("tool_detail")
+            lines = ["## MCP connectors"]
+            if not servers:
+                lines.append("No servers connected. Add one with `claude-credits mcp add --help`.")
+            for item in servers:
+                name, status = item.get("name", "?"), item.get("status", "unknown")
+                icon = "●" if status in ("connected", "ready") else "○"
+                lines.append(f"### {icon} {name} · {status}")
+                if item.get("error"):
+                    lines.append(str(item["error"]))
+                tools = item.get("tools", [])
+                if status in ("connected", "ready"):
+                    lines.append(f"{len(tools)} tools available")
+                if tools and detail == name:
+                    lines.extend(f"- `{tool.get('name', '?')}` — {tool.get('description', '')}"
+                                 for tool in tools)
+            lines.append("`/mcp tools NAME` shows descriptions. "
+                         "`/mcp reconnect NAME`, `/mcp enable NAME`, `/mcp disable NAME`. "
+                         "Use `claude-credits mcp --help` in your terminal to add, remove, and authenticate servers.")
+            self.add_message("assistant", "\n\n".join(lines))
         elif kind == "permission_request":
             if event.get("tool") == "AskUserQuestion":
                 self.ask_questions(process, event)
@@ -1497,6 +1528,47 @@ class ClaudeChatApp(App):
             self.action_tasks()
         elif command == "/files":
             self.action_files()
+        elif command == "/mcp":
+            parts = value.split()
+            if parts and parts[0] == "login" and len(parts) == 2:
+                from .mcp_config import command as mcp_command
+                with self.suspend():
+                    result = mcp_command(["login", parts[1]])
+                self.add_note("MCP authentication completed. Restart this chat's connection to load it."
+                              if result == 0 else f"MCP login exited with status {result}.")
+                self.close_process()
+            elif parts and parts[0] in ("reconnect", "enable", "disable") and len(parts) == 2:
+                if self.state.process is None or self.state.process.poll() is not None:
+                    self.start_process(self._generation)
+                request = ({"type": "mcp_reconnect", "name": parts[1]} if parts[0] == "reconnect"
+                           else {"type": "mcp_toggle", "name": parts[1],
+                                 "enabled": parts[0] == "enable"})
+                self.state.process.stdin.write(json.dumps(request) + "\n")
+                self.state.process.stdin.flush()
+            elif not parts or parts[0] == "tools" and len(parts) == 2:
+                if self.state.process is None or self.state.process.poll() is not None:
+                    self.start_process(self._generation)
+                self.state.process.stdin.write(json.dumps({"type": "mcp_status",
+                                                           "tool_detail": parts[1] if parts else None}) + "\n")
+                self.state.process.stdin.flush()
+            else:
+                self.add_note("MCP: /mcp, /mcp login NAME, /mcp reconnect NAME, "
+                              "/mcp enable NAME, /mcp disable NAME, /mcp tools NAME. "
+                              "Add any MCP server with `claude-credits mcp add --help` in your terminal.")
+            return True
+        elif command == "/skills":
+            from .skills import list_skills
+            found = list_skills(self.state.cwd)
+            lines = ["## Installed skills"]
+            lines.extend(f"- **{name}** ({scope}) — {description}"
+                         for name, scope, description, _ in found)
+            if not found:
+                lines.append("No skills installed yet.")
+            lines.append("Install from a directory or Git repository with "
+                         "`claude-credits skills install SOURCE`. Use `--scope project` "
+                         "for this project. Restart the chat to load new skills.")
+            self.add_message("assistant", "\n\n".join(lines))
+            return True
         elif command == "/artifacts":
             self.add_note("Claude.ai artifacts are hosted remotely and cannot be listed with a regular API key. "
                           "Use /files for local project outputs, or open an artifact link in your browser.")

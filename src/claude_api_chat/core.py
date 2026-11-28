@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,7 @@ PROJECTS = Path.home() / ".claude" / "projects"
 COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
 COMMANDS = ("/help", "/multi", "/sessions", "/resume", "/new", "/clear",
             "/model", "/effort", "/mode", "/cwd", "/status", "/cost",
-            "/copy", "/exit")
+            "/copy", "/mcp", "/exit")
 
 
 def complete_command(text, index):
@@ -561,6 +562,17 @@ def local_command(prompt, state):
         print("Commands: /multi, /sessions [search], /resume [ID], /new, /clear,")
         print("            /model NAME, /effort LEVEL, /mode MODE, /cwd DIRECTORY,")
         print("            /status, /cost, /copy, /exit")
+        print("            /mcp [list|add|login|logout|remove|...]")
+    elif command == "/mcp":
+        from .mcp_config import command as mcp_command
+        try:
+            arguments = shlex.split(value) if value else ["list"]
+        except ValueError as error:
+            print(f"MCP arguments: {error}")
+            return True
+        if arguments[0] not in ("list", "get", "help"):
+            close_process(state)
+        mcp_command(arguments)
         print("Other /... commands are forwarded to Claude.")
     elif command == "/status":
         show_status(state)
@@ -834,6 +846,12 @@ def chat(args):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "skills":
+        from .skills import command
+        return command(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "mcp":
+        from .mcp_config import command
+        return command(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "auth":
         from .auth import command
         return command(sys.argv[2:])

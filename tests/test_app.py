@@ -15,6 +15,9 @@ from textual.widgets import Markdown
 from claude_api_chat import core
 from claude_api_chat import auth
 from claude_api_chat import agent_worker
+from claude_api_chat import mcp_config
+from claude_api_chat import skills
+from claude_api_chat.browser_tools import Browser, server as browser_server
 from claude_api_chat.agent_worker import serialize
 from claude_api_chat.tui import (ActionHub, ApprovalScreen, ClaudeChatApp,
                                   SessionDetails, history, local_link_path)
@@ -33,6 +36,35 @@ def args(**overrides):
 
 
 class TranscriptTests(unittest.TestCase):
+    def test_mcp_manager_uses_bundled_cli_and_user_scope(self):
+        with patch.object(mcp_config, "BUNDLED_CLI", Path(__file__)), \
+             patch.object(mcp_config.subprocess, "call", return_value=0) as call:
+            self.assertEqual(mcp_config.command(["add", "--transport", "http", "example",
+                                                  "https://example.com/mcp"]), 0)
+            self.assertEqual(call.call_args.args[0][1:5],
+                             ["mcp", "add", "--scope", "user"])
+            self.assertEqual(mcp_config.command(["login", "example"]), 0)
+            self.assertEqual(call.call_args.args[0][1:], ["mcp", "login", "example"])
+
+    def test_browser_mcp_server_is_lazy_and_has_navigation_tools(self):
+        browser = Browser()
+        config = browser_server(browser)
+        self.assertEqual(config["name"], "browser")
+        self.assertIsNone(browser.context)
+
+    def test_local_skill_install_and_discovery(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "source"
+            source.mkdir()
+            (source / "SKILL.md").write_text("---\nname: demo-skill\ndescription: Demo\n---\nUse it.\n")
+            user_root = Path(root) / "installed"
+            with patch.object(skills, "directory", return_value=user_root):
+                installed = skills.install(str(source))
+                self.assertEqual(installed.name, "demo-skill")
+                self.assertEqual(skills.list_skills()[0][:3], ("demo-skill", "user", "Demo"))
+                with self.assertRaises(ValueError):
+                    skills.install(str(source))
+
     def test_local_markdown_links_resolve_files_and_lines(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "sample.py"

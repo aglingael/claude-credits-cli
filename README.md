@@ -59,8 +59,46 @@ F3 or `/tasks` opens a collapsible side panel for background tasks and agents. S
 
 Markdown file links in the conversation are underlined and colored. Select one to show its containing folder in the side tree, with **Preview**, **Open**, and **Reveal** actions for that file. The full preview also offers external opening. Web links open in the browser.
 
+## Browser and MCP connectors
+
+Claude can use a visible browser through the built-in `browser` MCP tools. Ask it to open a page, inspect its accessible content, click, fill fields, use the keyboard, switch tabs, or take a screenshot. The browser keeps a dedicated profile between runs, so sign-ins in that window persist. It tries installed Chrome or Edge first; if neither is available, Playwright downloads its matching Chromium on first use. This is a separate browser profile, so existing Chrome sign-ins are not imported. You can interact with the window yourself, including signing in. Keep only one active Claude Credits browser session at a time because the profile is shared.
+
+For **any MCP-compatible connector**, use the bundled MCP manager. Its configuration and OAuth credentials are shared with the Agent SDK; no separate Claude CLI installation is needed. New servers are added to the user scope by default, so they work across projects. Local `stdio`, remote HTTP/SSE, and JSON server configurations are supported. Restart the active chat after adding or removing a server.
+
+```bash
+claude-credits mcp --help
+claude-credits mcp add --transport http my-service https://example.com/mcp
+claude-credits mcp add local-service -- my-mcp-server --flag
+claude-credits mcp add-json custom '{"type":"http","url":"https://example.com/mcp"}'
+claude-credits mcp list
+claude-credits mcp login my-service
+claude-credits mcp logout my-service
+claude-credits mcp remove my-service
+```
+
+`mcp add --help` also documents headers, environment variables, OAuth client IDs, and scopes. Avoid putting secrets directly in shell history; use the interactive OAuth login where the server supports it. Some providers require their own CLI sign-in or OAuth client setup. Examples: `claude-credits mcp preset railway` requires Railway CLI and `railway login`; `preset elevenlabs` uses ElevenLabs' hosted OAuth endpoint; `preset gmail` requires a Google Cloud OAuth client configured for AI agents. These are examples; **no connector list is hardcoded as the only supported set**. Services without an MCP server need an MCP adapter.
+
+In the interactive chat, `/mcp` shows each connector's status and tool count; `/mcp tools NAME` lists its tools and descriptions. `/mcp login NAME`, `/mcp reconnect NAME`, `/mcp enable NAME`, and `/mcp disable NAME` are also available. The action menu includes MCP status.
+
+## Skills
+
+Claude Code skills in `~/.claude/skills/` and the current project's `.claude/skills/` are available to the Agent SDK. Install a directory containing `SKILL.md`, or clone a Git repository and select a skill subdirectory. Restart the active chat after installing a skill. Use `/skills` or the action menu to see the available user and project skills.
+
+```bash
+claude-credits skills --help
+claude-credits skills install ./my-skill
+claude-credits skills install https://github.com/owner/skills.git --subdir skills/my-skill
+claude-credits skills install ./my-skill --scope project
+claude-credits skills list
+claude-credits skills remove my-skill
+```
+
+Installed skills may contain instructions and scripts that Claude can run with normal tool permissions. Inspect a skill before installing it.
+
 - `claude-credits --help`: startup options.
 - `claude-credits auth --help`: API key commands.
+- `claude-credits mcp --help`: add, authenticate, and manage MCP connectors.
+- `claude-credits skills --help`: install and manage Claude Code skills.
 - `/menu` or `/help`: open the searchable actions popup.
 - [Full documentation](https://aglingael.github.io/claude-credits-cli/): setup, sessions, shortcuts, costs, and FAQ.
 
