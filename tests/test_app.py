@@ -91,13 +91,21 @@ class TranscriptTests(unittest.TestCase):
             state = core.ChatState(cwd=Path(root), permission_mode="manual")
             state.session_id = first
             core.local_command("/mode bypassPermissions", state)
+            core.local_command("/model opus", state)
+            core.local_command("/effort high", state)
             self.assertEqual(core.load_session_mode(first), "bypassPermissions")
+            self.assertEqual(core.load_session_settings(first)["model"], "opus")
+            self.assertEqual(core.load_session_settings(first)["effort"], "high")
             core.set_session(state, second)
             self.assertEqual(state.permission_mode, "manual")
+            self.assertIsNone(state.model)
+            self.assertIsNone(state.effort)
             core.set_session(state, first)
             self.assertEqual(state.permission_mode, "bypassPermissions")
+            self.assertEqual((state.model, state.effort), ("opus", "high"))
             core.local_command("/new", state)
             self.assertEqual(state.permission_mode, "manual")
+            self.assertEqual((state.model, state.effort), (None, None))
 
     def test_mcp_manager_uses_bundled_cli_and_user_scope(self):
         with patch.object(mcp_config, "BUNDLED_CLI", Path(__file__)), \
@@ -322,14 +330,26 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             async with app.run_test(size=(90, 28)) as pilot:
                 app.state.session_id = first
                 app.set_permission_mode("bypassPermissions")
+                app.command("/model opus")
+                app.command("/effort high")
+                app.command("/mode plan")
+                self.assertIn("plan", str(app.query_one("#mode-switch").label))
+                self.assertEqual(core.load_session_mode(first), "plan")
+                app.command("/mode bypassPermissions")
                 self.assertEqual(core.load_session_mode(first), "bypassPermissions")
+                self.assertEqual(core.load_session_settings(first)["model"], "opus")
+                self.assertIn("Model: opus · Effort: high",
+                              str(app.query_one("#model-status").render()))
                 app.open_session(second)
                 self.assertEqual(app.state.permission_mode, "manual")
+                self.assertEqual((app.state.model, app.state.effort), (None, None))
                 app.open_session(first)
                 self.assertEqual(app.state.permission_mode, "bypassPermissions")
+                self.assertEqual((app.state.model, app.state.effort), ("opus", "high"))
                 self.assertIn("bypassPermissions", str(app.query_one("#mode-switch").label))
                 app.command("/new")
                 self.assertEqual(app.state.permission_mode, "manual")
+                self.assertEqual((app.state.model, app.state.effort), (None, None))
                 app.state.session_id = None
                 app.set_permission_mode("acceptEdits")
                 worker = object()
@@ -349,6 +369,25 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             async with overridden.run_test(size=(90, 28)):
                 self.assertEqual(overridden.state.permission_mode, "plan")
                 overridden.action_quit()
+
+    async def test_explicit_startup_settings_are_saved_for_the_resumed_session(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(core, "SESSION_MODES", Path(root)):
+            session_id = str(uuid.uuid4())
+            app = ClaudeChatApp(args(cwd=root, resume=session_id,
+                                     permission_mode="bypassPermissions",
+                                     model="sonnet", effort="xhigh"))
+            async with app.run_test(size=(100, 30)):
+                self.assertEqual(app.state.permission_mode, "bypassPermissions")
+                app.action_quit()
+            self.assertEqual(core.load_session_settings(session_id), {
+                "permission_mode": "bypassPermissions", "model": "sonnet", "effort": "xhigh"})
+            reopened = ClaudeChatApp(args(cwd=root, resume=session_id))
+            async with reopened.run_test(size=(100, 30)):
+                self.assertEqual((reopened.state.permission_mode, reopened.state.model,
+                                  reopened.state.effort), ("bypassPermissions", "sonnet", "xhigh"))
+                self.assertIn("bypassPermissions", str(reopened.query_one("#mode-switch").label))
+                self.assertIn("Effort: xhigh", str(reopened.query_one("#model-status").render()))
+                reopened.action_quit()
 
     async def test_claude_can_open_views_without_stopping_its_response(self):
         with tempfile.TemporaryDirectory() as root:

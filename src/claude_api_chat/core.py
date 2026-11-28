@@ -371,34 +371,59 @@ def session_mode_path(session_id: str) -> Path:
 
 
 def load_session_mode(session_id: str) -> str | None:
+    return load_session_settings(session_id).get("permission_mode")
+
+
+def load_session_settings(session_id: str) -> dict:
     try:
         uuid.UUID(session_id)
-    except ValueError:
-        return None
+    except (ValueError, TypeError):
+        return {}
     try:
         data = json.loads(session_mode_path(session_id).read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
-        return None
-    mode = data.get("permission_mode") if isinstance(data, dict) and data.get("session_id") == session_id else None
-    return mode if mode in PERMISSION_MODES else None
+        return {}
+    if not isinstance(data, dict) or data.get("session_id") != session_id:
+        return {}
+    settings = {}
+    if data.get("permission_mode") in PERMISSION_MODES:
+        settings["permission_mode"] = data["permission_mode"]
+    for field in ("model", "effort"):
+        value = data.get(field)
+        if value is None or isinstance(value, str) and (field == "model" or
+                                                        value in ("low", "medium", "high", "xhigh", "max")):
+            if field in data:
+                settings[field] = value
+    return settings
 
 
-def save_session_mode(session_id: str | None, mode: str | None) -> None:
-    if not session_id or mode not in PERMISSION_MODES:
+def save_session_settings(session_id: str | None, **changes) -> None:
+    if not session_id:
         return
     try:
         uuid.UUID(session_id)
     except ValueError:
         return
+    allowed = {"permission_mode", "model", "effort"}
+    changes = {key: value for key, value in changes.items() if key in allowed}
+    if not changes:
+        return
+    data = load_session_settings(session_id)
+    data.update(changes)
+    data["session_id"] = session_id
     target = session_mode_path(session_id)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
     try:
-        temporary.write_text(json.dumps({"session_id": session_id, "permission_mode": mode}),
-                             encoding="utf-8")
+        temporary.write_text(json.dumps(data), encoding="utf-8")
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def save_session_mode(session_id: str | None, mode: str | None) -> None:
+    if mode in PERMISSION_MODES:
+        save_session_settings(session_id, permission_mode=mode)
 
 
 def session_metadata(path):
@@ -537,6 +562,10 @@ class ChatState:
     session_id: str | None = None
     model: str | None = None
     effort: str | None = None
+    default_model: str | None = None
+    default_effort: str | None = None
+    model_override: bool = False
+    effort_override: bool = False
     permission_mode: str | None = None
     default_permission_mode: str = "manual"
     permission_mode_override: bool = False
@@ -550,6 +579,8 @@ class ChatState:
 
 
 def close_process(state, force=False):
+    save_session_settings(state.session_id, permission_mode=state.permission_mode,
+                          model=state.model, effort=state.effort)
     process = state.process
     state.process = None
     if process is None:
@@ -578,8 +609,13 @@ def close_process(state, force=False):
 def set_session(state, session_id):
     close_process(state)
     state.session_id = session_id
+    saved = load_session_settings(session_id)
     state.permission_mode = (state.default_permission_mode if state.permission_mode_override else
-                             load_session_mode(session_id) or state.default_permission_mode)
+                             saved.get("permission_mode") or state.default_permission_mode)
+    state.model = state.default_model if state.model_override else saved.get("model", state.default_model)
+    state.effort = state.default_effort if state.effort_override else saved.get("effort", state.default_effort)
+    save_session_settings(session_id, permission_mode=state.permission_mode,
+                          model=state.model, effort=state.effort)
     path = session_file(session_id)
     if path:
         saved_cwd, _ = session_metadata(path)
@@ -666,12 +702,15 @@ def local_command(prompt, state):
         close_process(state)
         state.session_id = None
         state.permission_mode = state.default_permission_mode
+        state.model = state.default_model
+        state.effort = state.default_effort
         state.last_response = ""
         print(colored("New session will start with the next message.", "2"))
     elif command == "/model":
         if value:
             close_process(state)
             state.model = value
+            save_session_settings(state.session_id, model=value)
             print(colored(f"Model: {value}", "2"))
         else:
             print(f"Current model: {state.model or 'default'}")
@@ -679,6 +718,7 @@ def local_command(prompt, state):
         if value in ("low", "medium", "high", "xhigh", "max"):
             close_process(state)
             state.effort = value
+            save_session_settings(state.session_id, effort=value)
             print(colored(f"Effort: {value}", "2"))
         else:
             print("Levels: low, medium, high, xhigh, max")
@@ -705,6 +745,8 @@ def local_command(prompt, state):
                 state.cwd = directory
                 state.session_id = None
                 state.permission_mode = state.default_permission_mode
+                state.model = state.default_model
+                state.effort = state.default_effort
                 print(colored(f"Directory: {directory}  |  new session", "2"))
             else:
                 print("Directory not found.")
@@ -756,6 +798,8 @@ def chat(args):
         cwd=Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd(),
         keep_awake=not getattr(args, "no_keep_awake", False),
         model=args.model, effort=args.effort, permission_mode=args.permission_mode or "manual",
+        default_model=args.model, default_effort=args.effort,
+        model_override=args.model is not None, effort_override=args.effort is not None,
         default_permission_mode=args.permission_mode or "manual",
         permission_mode_override=args.permission_mode is not None,
         max_budget_usd=args.max_budget_usd,
@@ -829,7 +873,9 @@ def chat(args):
                     continue
                 if event.get("session_id"):
                     if state.session_id != event["session_id"]:
-                        save_session_mode(event["session_id"], state.permission_mode)
+                        save_session_settings(event["session_id"],
+                                              permission_mode=state.permission_mode,
+                                              model=state.model, effort=state.effort)
                     state.session_id = event["session_id"]
                 kind = event.get("type")
                 if kind == "permission_request":

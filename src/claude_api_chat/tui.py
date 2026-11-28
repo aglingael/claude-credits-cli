@@ -792,6 +792,8 @@ class ClaudeChatApp(App):
     #tasks-switch { width: auto; min-width: 0; height: 1; padding: 0 1; margin-right: 1;
                     background: #34312e; color: #d9a28c; }
     #tasks-switch:hover, #tasks-switch:focus { background: #704b3e; color: #fff4eb; }
+    #model-status { width: auto; max-width: 42; height: 1; padding: 0 1;
+                    margin-right: 1; background: #302d2a; color: #d6cbc3; overflow: hidden; }
     #billing-status { width: auto; height: 1; }
     #main-body { height: 1fr; }
     #conversation { width: 1fr; height: 1fr; scrollbar-size: 1 1; padding: 1 2; align: center top; }
@@ -856,6 +858,8 @@ class ClaudeChatApp(App):
             ui_enabled=True,
             keep_awake=not getattr(args, "no_keep_awake", False),
             model=args.model, effort=args.effort,
+            default_model=args.model, default_effort=args.effort,
+            model_override=args.model is not None, effort_override=args.effort is not None,
             permission_mode=args.permission_mode or "manual",
             default_permission_mode=args.permission_mode or "manual",
             permission_mode_override=args.permission_mode is not None,
@@ -933,6 +937,7 @@ class ClaudeChatApp(App):
         with Horizontal(id="status-row"):
             yield Static(id="status")
             yield Button("Tasks: 0 · Agents: 0", id="tasks-switch")
+            yield Static("Model: default · Effort: default", id="model-status")
             yield Button("manual ▾", id="mode-switch")
             yield Link("Actual balance: Console ↗", url=BILLING_URL, id="billing-status")
         with Horizontal(id="main-body"):
@@ -994,7 +999,6 @@ class ClaudeChatApp(App):
 
     def update_status(self) -> None:
         session = (self.state.session_id or "new")[:8]
-        model = self.state.model or "default"
         cwd = self.state.cwd
         normalized = str(cwd).replace("\\", "/")
         if "/.claude/worktrees/" in normalized:
@@ -1007,12 +1011,15 @@ class ClaudeChatApp(App):
         if self.size.width < 120:
             status = f"{cwd.name[:28]}  ·  session {session}  ·  ${self.tool_spend:.4f} spent"
         else:
-            status = (f"{location}  ·  {model}  ·  "
-                      f"session {session}  ·  spent here ${self.tool_spend:.4f}"
+            status = (f"{location}  ·  session {session}  ·  spent here ${self.tool_spend:.4f}"
                       + (f"  ·  {balance}" if balance else ""))
         self.query_one("#status", Static).update(
             status)
         self.query_one("#mode-switch", Button).label = f"{self.state.permission_mode} ▾"
+        model_status = self.query_one("#model-status", Static)
+        model_status.update(f"Model: {self.state.model or 'default'} · Effort: {self.state.effort or 'default'}")
+        model_status.tooltip = (f"Model: {self.state.model or 'default'}\n"
+                                f"Reasoning effort: {self.state.effort or 'default'}")
         active_tasks = [task for task in self.background_tasks.values()
                         if task.get("status") not in FINISHED_TASK_STATES]
         task_count = sum(task_kind(task) == "Task" for task in active_tasks)
@@ -1204,10 +1211,15 @@ class ClaudeChatApp(App):
         if mode != self.state.permission_mode:
             self.close_process()
             self.state.permission_mode = mode
-            core.save_session_mode(self.state.session_id, mode)
+            self.save_current_settings()
             self.add_note(f"Permission mode: {mode} · applies from the next request")
             self.update_status()
         self.query_one("#composer", Composer).focus()
+
+    def save_current_settings(self) -> None:
+        core.save_session_settings(self.state.session_id,
+                                   permission_mode=self.state.permission_mode,
+                                   model=self.state.model, effort=self.state.effort)
 
     def action_tasks(self) -> None:
         self.query_one("#workspace-sidebar", WorkspaceSidebar).show_mode("tasks")
@@ -1541,9 +1553,11 @@ class ClaudeChatApp(App):
         except (OSError, ValueError, RuntimeError) as error:
             self.add_note(f"Could not fork session: {error}", "cost")
             return
-        source_mode = (self.state.permission_mode if session_id == self.state.session_id else
-                       core.load_session_mode(session_id) or self.state.default_permission_mode)
-        core.save_session_mode(result.session_id, source_mode)
+        source_settings = ({"permission_mode": self.state.permission_mode,
+                            "model": self.state.model, "effort": self.state.effort}
+                           if session_id == self.state.session_id else
+                           core.load_session_settings(session_id))
+        core.save_session_settings(result.session_id, **source_settings)
         self.open_session(result.session_id)
         self.add_note(f"Forked from {session_id[:8]} · original session preserved.")
 
@@ -1740,7 +1754,9 @@ class ClaudeChatApp(App):
             return
         if event.get("session_id"):
             if self.state.session_id != event["session_id"]:
-                core.save_session_mode(event["session_id"], self.state.permission_mode)
+                core.save_session_settings(event["session_id"],
+                                           permission_mode=self.state.permission_mode,
+                                           model=self.state.model, effort=self.state.effort)
             self.state.session_id = event["session_id"]
             core.save_last_session(self.state.session_id)
             self.clear_last_session_offer()
@@ -1998,6 +2014,7 @@ class ClaudeChatApp(App):
         self.close_process(force=True)
 
     def close_process(self, force: bool = False) -> None:
+        self.save_current_settings()
         process = self.state.process
         self.state.process = None
         if process is None:
@@ -2170,6 +2187,8 @@ class ClaudeChatApp(App):
             self.close_process()
             self.state.session_id = None
             self.state.permission_mode = self.state.default_permission_mode
+            self.state.model = self.state.default_model
+            self.state.effort = self.state.default_effort
             self.initial_session = None
             self.background_tasks.clear()
             self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
@@ -2201,14 +2220,17 @@ class ClaudeChatApp(App):
             if command == "/effort": self.state.effort = value
             if command == "/mode":
                 self.state.permission_mode = value
-                core.save_session_mode(self.state.session_id, value)
             if command == "/cwd":
                 self.state.cwd = path
                 self.query_one("#workspace-sidebar", WorkspaceSidebar).set_root(path)
                 self.state.session_id = None
                 self.state.permission_mode = self.state.default_permission_mode
+                self.state.model = self.state.default_model
+                self.state.effort = self.state.default_effort
                 self.initial_session = None
                 self.reload_command_catalog()
+            else:
+                self.save_current_settings()
             self.add_note(f"{command[1:]}: {value}")
             self.update_status()
         elif command == "/cost":
@@ -2253,10 +2275,16 @@ class ClaudeChatApp(App):
         self.clear_last_session_offer()
         if core.session_file(session_id):
             core.save_last_session(session_id)
+        saved = core.load_session_settings(session_id)
         self.state.permission_mode = (
             self.state.default_permission_mode if self.state.permission_mode_override else
-            core.load_session_mode(session_id) or self.state.default_permission_mode
+            saved.get("permission_mode") or self.state.default_permission_mode
         )
+        self.state.model = (self.state.default_model if self.state.model_override else
+                            saved.get("model", self.state.default_model))
+        self.state.effort = (self.state.default_effort if self.state.effort_override else
+                             saved.get("effort", self.state.default_effort))
+        self.save_current_settings()
         self.initial_session = session_id
         self.background_tasks = load_saved_tasks(core.session_file(session_id))
         sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
