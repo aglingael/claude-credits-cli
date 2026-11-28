@@ -43,6 +43,8 @@ def local_link_path(href: str, cwd: Path) -> Path | None:
         if parsed.netloc not in ("", "localhost"):
             return None
         name = unquote(parsed.path)
+        if os.name == "nt" and len(name) > 3 and name[0] == "/" and name[2:4] == ":/":
+            name = name[1:]
     elif parsed.scheme and not (os.name == "nt" and len(parsed.scheme) == 1):
         return None
     else:
