@@ -1023,6 +1023,14 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             with patch("claude_api_chat.tui.shutil.which", return_value=None):
                 app.copy_selected("selected text")
             self.assertEqual(app.clipboard, "selected text")
+            composer.clear()
+            composer.insert("hello world")
+            await pilot.press("shift+left", "shift+left", "shift+left")
+            self.assertEqual(composer.selected_text, "rld")
+            await pilot.press("alt+c")
+            self.assertEqual(app.clipboard, "rld")
+            await pilot.press("ctrl+shift+a", "f8")
+            self.assertEqual(app.clipboard, "hello world")
             app.action_quit()
 
     async def test_balance_link_opens_console_billing(self):

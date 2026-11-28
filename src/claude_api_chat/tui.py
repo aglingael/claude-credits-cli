@@ -111,6 +111,11 @@ def local_link_path(href: str, cwd: Path) -> Path | None:
 class Composer(TextArea):
     """Enter sends; Shift+Enter (or Ctrl+O) inserts a newline."""
 
+    BINDINGS = [
+        Binding("alt+c,ctrl+shift+c,f8", "copy", "Copy selected prompt", show=False),
+        Binding("ctrl+shift+a", "select_all", "Select entire prompt", show=False),
+    ]
+
     class Submitted(Message):
         pass
 
@@ -154,6 +159,10 @@ class Composer(TextArea):
             event.stop()
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
+        if self.selected_text:
+            self.app.copy_selected(self.selected_text)
+
+    def action_copy(self) -> None:
         if self.selected_text:
             self.app.copy_selected(self.selected_text)
 
@@ -930,7 +939,7 @@ class ClaudeChatApp(App):
         "/usage": "Show Claude usage",
         "/doctor": "Check Claude installation",
     }
-    DEFAULT_HINT = "/menu or Ctrl+K: actions · Tab: controls · Enter: select/send · Ctrl+C: quit/interrupt"
+    DEFAULT_HINT = "Select text: auto-copy · Alt+C/F8: copy · Ctrl+Shift+A: select all · /menu: actions · Ctrl+C: interrupt"
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -1200,6 +1209,8 @@ class ClaudeChatApp(App):
         elif action == "help":
             self.add_note("Shortcuts: Enter send · Shift+Enter newline · Ctrl+K actions · "
                           "/ commands · Tab controls · F2 sessions · Page Up/Down scroll · "
+                          "Mouse selection copies automatically · Shift+arrows select prompt text · "
+                          "Alt+C or F8 copies it · Ctrl+Shift+A selects all · "
                           "Ctrl+C interrupt/quit · Ctrl+Q quit")
 
     def set_permission_mode(self, mode: str | None) -> None:
@@ -1673,8 +1684,24 @@ class ClaudeChatApp(App):
         if not value:
             return
         self.copy_to_clipboard(value)
+        command = None
         if shutil.which("pbcopy"):
-            subprocess.run(["pbcopy"], input=value, text=True, check=False)
+            command = ["pbcopy"]
+        elif os.name == "nt" and shutil.which("clip.exe"):
+            command = ["clip.exe"]
+        elif os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            command = ["wl-copy"]
+        elif os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                command = ["xclip", "-selection", "clipboard"]
+            elif shutil.which("xsel"):
+                command = ["xsel", "--clipboard", "--input"]
+        if command:
+            try:
+                subprocess.run(command, input=value, text=True, check=False,
+                               timeout=2, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
     def on_text_selected(self, event: events.TextSelected) -> None:
         value = self.screen.get_selected_text()

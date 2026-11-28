@@ -114,7 +114,7 @@ Installed skills may contain instructions and scripts that Claude can run with n
 - `/menu` or `/help`: open the searchable actions popup.
 - [Full documentation](https://aglingael.github.io/claude-credits-cli/): setup, sessions, shortcuts, costs, and FAQ.
 
-Selecting conversation text with the mouse copies it to the clipboard. On macOS, the tool also uses `pbcopy`.
+Select conversation or prompt text with the mouse to copy it automatically. In the prompt, use Shift+arrow keys to select text, then **Alt+C** (or **F8**) to copy; **Ctrl+Shift+A** selects the whole prompt. These shortcuts are available on macOS, Windows, and Linux when the terminal forwards the keys to the app. **Ctrl+C** interrupts the current response or quits when idle. The app uses the terminal's OSC 52 clipboard support and also uses `pbcopy` on macOS, `clip.exe` on Windows, or `wl-copy`/`xclip`/`xsel` when available on Linux.
 
 Any displayed remaining balance is a **local estimate** based on an amount you provide. The “Actual balance: Console ↗” link in the full-screen interface opens [Claude Console billing](https://platform.claude.com/settings/billing).
 
