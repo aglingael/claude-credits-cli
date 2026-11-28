@@ -262,8 +262,14 @@ async def run(args) -> None:
                     usage = await client.get_context_usage()
                 except Exception:
                     return  # Informational only; older CLIs may not support it.
-                emit({"type": "context_usage", **{key: usage.get(key) for key in (
-                    "percentage", "totalTokens", "maxTokens", "model", "autoCompactThreshold")}})
+                event = {"type": "context_usage", **{key: usage.get(key) for key in (
+                    "percentage", "totalTokens", "maxTokens", "model", "autoCompactThreshold")}}
+                if request.get("detail"):
+                    event["detail"] = True
+                    event["categories"] = [{"name": item.get("name"), "tokens": item.get("tokens")}
+                                           for item in usage.get("categories") or []
+                                           if isinstance(item, dict) and not item.get("isDeferred")]
+                emit(event)
                 return
             try:
                 if kind == "interrupt":

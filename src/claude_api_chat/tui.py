@@ -44,6 +44,7 @@ from .workspace_views import (FINISHED_TASK_STATES, FilePanel, TaskPanel, Worksp
 from .integration_views import McpPanel, SkillsPanel, TerminalPanel
 from .transcript import (ToolLine, history_items, rewind_points, todo_lines, tool_details, tool_label,
                          tool_name)
+from .transcript import result_summary as transcript_summary
 
 
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -117,6 +118,8 @@ def turn_cost(previous_total: float | None, cost: float, resumed: bool) -> float
 
 
 def format_tokens(count: int) -> str:
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.1f}M"
     return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
 
 
@@ -285,7 +288,11 @@ class Composer(TextArea):
             super().action_paste()
 
     def _on_key(self, event: events.Key) -> None:
-        if self.app.slash_visible and event.key in ("up", "down", "tab", "enter", "escape"):
+        if event.character == "?" and not self.text:
+            self.app.push_screen(HelpScreen())  # As in Claude Code: ? shows shortcuts.
+            event.prevent_default()
+            event.stop()
+        elif self.app.slash_visible and event.key in ("up", "down", "tab", "enter", "escape"):
             if event.key == "up":
                 self.app.move_slash(-1)
             elif event.key == "down":
@@ -440,63 +447,69 @@ def middle_ellipsis(value: str, width: int) -> str:
 
 
 class ActionHub(ModalScreen[str | None]):
+    """Every important action, grouped by purpose, with its shortcut."""
+
     CSS = """
     ActionHub { align: center middle; background: #10100fcc; }
-    #action-card { width: 84%; max-width: 112; height: 70%; max-height: 32;
+    #action-card { width: 86%; max-width: 116; height: 86%; max-height: 40;
                    border: round #d97757; background: #242320; padding: 1 2; }
     #action-title { height: 1; color: #f4eee8; text-style: bold; }
-    #action-subtitle { height: 1; color: #a99e96; }
-    #action-search { height: 2; margin-top: 1; padding: 0 1;
-                     border: none; border-bottom: solid #6b4c40;
+    #action-search { height: 1; margin: 1 0; padding: 0 1; border: none;
                      background: #34312e; color: #f4eee8; }
-    #action-search:focus { border-bottom: solid #d97757; background: #3d3834; }
-    #action-list { height: 1fr; background: #242320; scrollbar-size: 1 0; }
+    #action-search:focus { background: #3d3834; }
+    #action-list { height: 1fr; background: #242320; border: none; scrollbar-size: 1 0; }
+    #action-list:focus { border: none; }
     #action-list > .option-list--option-highlighted {
         background: #704b3e; color: #fff4eb; text-style: bold;
     }
+    #action-list > .option-list--option-disabled { color: #d9a28c; text-style: bold; }
     #action-footer { height: 1; color: #a99e96; }
     """
+    # (action, category, title, description, shortcut)
     ACTIONS = (
-        ("sessions-all", "Sessions · Browse all projects", "Search and resume any saved session"),
-        ("sessions-project", "Sessions · Current project", "Search this project and its worktrees"),
-        ("sessions-worktrees", "Sessions · Worktrees", "Search sessions in worktrees"),
-        ("session-current", "Session · Current status", "See title, branch, directory, ID, and cost"),
-        ("session-inspect", "Session · Inspect another", "Choose any session to view its details"),
-        ("fork-current", "Session · Fork current", "Branch this conversation and continue in the fork"),
-        ("fork-choose", "Session · Fork another", "Choose a saved session to branch"),
-        ("rename", "Session · Rename current", "Give this conversation a useful title"),
-        ("tag", "Session · Tag current", "Organize this conversation with a label"),
-        ("untag", "Session · Remove tag", "Clear the current session's label"),
-        ("copy-id", "Session · Copy ID", "Copy the current session identifier"),
-        ("new", "Session · Start new", "Start a new conversation in this directory"),
-        ("new-elsewhere", "Session · New in another project", "Choose the directory Claude works in"),
-        ("slash", "Commands · Browse all", "Browse Claude and local slash commands"),
-        ("tasks", "Tasks · Background work", "Inspect running tasks and agents"),
-        ("files", "Files · Project explorer", "Browse local files and preview source code"),
-        ("mcp", "Connectors · MCP servers", "Show connection status and available tools"),
-        ("skills", "Skills · Installed", "Browse available user and project skills"),
-        ("terminal", "Terminal · Run commands", "Run setup commands inside this project"),
-        ("refresh-commands", "Commands · Refresh", "Reload commands for this project"),
-        ("cost", "Usage · Cost and balance", "Show tracked spending and balance estimate"),
-        ("model", "Settings · Model", "Choose the Claude model"),
-        ("effort", "Settings · Reasoning effort", "Choose how deeply Claude thinks"),
-        ("mode", "Settings · Permissions", "Choose manual approval or allow-all mode"),
-        ("awake", "Settings · Keep awake", "Toggle idle-sleep prevention during active work"),
-        ("cwd", "Settings · Working directory", "Change the project with /cwd"),
-        ("copy", "Answer · Copy last", "Copy Claude's most recent answer"),
-        ("billing", "Credits · Open Console", "Check actual credits in Claude Console"),
-        ("auth-status", "Credits · API key status", "Show where the API key comes from"),
-        ("auth-login", "Credits · Set API key", "Save or replace the API key"),
-        ("auth-logout", "Credits · Remove saved key", "Remove an API key from the system keyring"),
-        ("docs", "Help · Open documentation", "Read setup and usage guidance"),
-        ("help", "Help · Shortcuts", "Show keyboard shortcuts and help"),
+        ("new", "Conversation", "New conversation", "Start fresh in this project", "/new"),
+        ("new-elsewhere", "Conversation", "New in another project", "Choose the directory Claude works in", "/cwd"),
+        ("rewind", "Conversation", "Rewind", "Go back to an earlier message, optionally undoing edits", "Esc Esc"),
+        ("fork-current", "Conversation", "Fork", "Branch this conversation and continue in the fork", "/fork"),
+        ("copy", "Conversation", "Copy last answer", "Copy Claude's most recent answer", "/copy"),
+        ("export", "Conversation", "Export", "Save the conversation as Markdown and copy it", "/export"),
+        ("context", "Conversation", "Context usage", "See what fills the context window", "/context"),
+        ("compact", "Conversation", "Compact", "Summarize the conversation to free context", "/compact"),
+        ("sessions-all", "Sessions", "Browse all projects", "Search and resume any saved session", "F2"),
+        ("sessions-project", "Sessions", "Current project", "Search this project and its worktrees", ""),
+        ("sessions-worktrees", "Sessions", "Worktrees", "Search sessions in worktrees", "/worktrees"),
+        ("session-current", "Sessions", "Current status", "Title, branch, directory, ID, and cost", "/session"),
+        ("session-inspect", "Sessions", "Inspect another", "View any session's details", ""),
+        ("fork-choose", "Sessions", "Fork another", "Choose a saved session to branch", ""),
+        ("rename", "Sessions", "Rename", "Give this conversation a useful title", ""),
+        ("tag", "Sessions", "Tag", "Organize this conversation with a label", ""),
+        ("untag", "Sessions", "Remove tag", "Clear this conversation's label", ""),
+        ("copy-id", "Sessions", "Copy ID", "Copy the session identifier", ""),
+        ("model", "Settings", "Model", "Choose the Claude model", "/model"),
+        ("effort", "Settings", "Reasoning effort", "Choose how deeply Claude thinks", "/effort"),
+        ("mode", "Settings", "Permissions", "Ask, accept edits, plan, or allow all", "Shift+Tab"),
+        ("cwd", "Settings", "Working directory", "Change the project with /cwd", "/cwd"),
+        ("awake", "Settings", "Keep awake", "Toggle idle-sleep prevention during work", "/awake"),
+        ("tasks", "Workspace", "Tasks and plan", "Claude's plan, background tasks and agents", "F3"),
+        ("files", "Workspace", "Files", "Browse and preview project files", "F4"),
+        ("terminal", "Workspace", "Terminal", "Run commands in an integrated terminal", "/terminal"),
+        ("mcp", "Workspace", "Connectors (MCP)", "Connection status and available tools", "/mcp"),
+        ("skills", "Workspace", "Skills", "Browse, install, and remove skills", "/skills"),
+        ("slash", "Workspace", "All commands", "Browse Claude and local slash commands", "/"),
+        ("refresh-commands", "Workspace", "Reload Claude", "Reload commands, connectors, and skills", ""),
+        ("cost", "Credits", "Spending", "Tracked spending and balance estimate", "/cost"),
+        ("billing", "Credits", "Open Console", "Check actual credits in Claude Console", ""),
+        ("auth-status", "Credits", "API key status", "Where the API key comes from", "/auth"),
+        ("auth-login", "Credits", "Set API key", "Save or replace the API key", ""),
+        ("auth-logout", "Credits", "Remove saved key", "Remove the key from the system keyring", ""),
+        ("help", "Help", "Keyboard shortcuts", "Every shortcut and prompt prefix", "?"),
+        ("docs", "Help", "Documentation", "Setup and usage guidance", ""),
     )
 
     def compose(self) -> ComposeResult:
         with Vertical(id="action-card"):
             yield Label("Actions", id="action-title")
-            yield Static("Search sessions, settings, credits, and help", id="action-subtitle")
-            yield Input(placeholder="⌕  Search actions…", id="action-search")
+            yield Input(placeholder="⌕  Type to search actions…", id="action-search")
             yield OptionList(id="action-list")
             yield Static(id="action-footer")
 
@@ -506,35 +519,50 @@ class ActionHub(ModalScreen[str | None]):
         self.query_one("#action-search", Input).focus()
 
     def refresh_options(self, query: str) -> None:
+        needle = query.casefold()
         self.matches = [item for item in self.ACTIONS
-                        if query.casefold() in " ".join(item).casefold()]
+                        if needle in f"{item[1]} · {item[2]} {item[3]} {item[4]}".casefold()]
         options = self.query_one("#action-list", OptionList)
         options.clear_options()
-        for key, title, description in self.matches:
-            options.add_option(Option(f"{title:<34} {description[:62]}", id=key))
-        if self.matches:
-            options.highlighted = 0
+        category = None
+        for key, group, title, description, shortcut in self.matches:
+            if group != category:
+                category = group
+                options.add_option(Option(Text(group.upper(), style="bold #d9a28c"), disabled=True))
+            room = max(10, min(116, int(self.app.size.width * 0.86)) - 6 - 2 - 25 - 11 - 2)
+            row = Text.assemble(("  " + title.ljust(25), "#f4eee8"), (shortcut.ljust(11), "#d9a28c"),
+                                (description if len(description) <= room else description[:room - 1] + "…",
+                                 "#a99e96"))
+            options.add_option(Option(row, id=key))
+        first = next((index for index in range(options.option_count)
+                      if not options.get_option_at_index(index).disabled), None)
+        options.highlighted = first
         self.query_one("#action-footer", Static).update(
-            f"{len(self.matches)} actions  ·  ↑↓ select  ·  PgUp/PgDn scroll  ·  Enter open  ·  Esc close")
+            f"{len(self.matches)} actions  ·  ↑↓ select  ·  Enter open  ·  Esc close")
+
+    def selected_action(self) -> str | None:
+        options = self.query_one("#action-list", OptionList)
+        if options.highlighted is None:
+            return None
+        return options.get_option_at_index(options.highlighted).id
 
     def on_input_changed(self, event: Input.Changed) -> None:
         self.refresh_options(event.value)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        options = self.query_one("#action-list", OptionList)
-        if self.matches:
-            self.dismiss(self.matches[options.highlighted or 0][0])
+        action = self.selected_action()
+        if action:
+            self.dismiss(action)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        self.dismiss(self.matches[event.option_index][0])
+        if event.option.id:
+            self.dismiss(event.option.id)
 
     def on_key(self, event: events.Key) -> None:
         if self.focused and self.focused.id == "action-search" and event.key in ("up", "down", "pageup", "pagedown"):
             options = self.query_one("#action-list", OptionList)
-            if options.option_count:
-                step = {"up": -1, "down": 1, "pageup": -8, "pagedown": 8}[event.key]
-                options.highlighted = max(0, min(options.option_count - 1,
-                                                  (options.highlighted or 0) + step))
+            action = {"up": "cursor_up", "down": "cursor_down", "pageup": "page_up", "pagedown": "page_down"}
+            getattr(options, "action_" + action[event.key])()
             event.stop()
 
     def key_escape(self) -> None:
@@ -1037,6 +1065,99 @@ class QuestionScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class HelpScreen(ModalScreen[None]):
+    """Keyboard shortcuts and prompt prefixes, like Claude Code's ? overlay."""
+
+    CSS = """
+    HelpScreen { align: center middle; background: #10100fcc; }
+    #help-card { width: 86%; max-width: 110; height: auto; max-height: 90%;
+                 border: round #d97757; background: #242320; padding: 1 2; }
+    #help-title { color: #f4eee8; text-style: bold; margin-bottom: 1; }
+    #help-columns { height: auto; }
+    .help-column { width: 1fr; height: auto; }
+    #help-footer { color: #a99e96; margin-top: 1; }
+    """
+    LEFT = (("Prompt", None), ("Enter", "Send (or send now)"), ("Shift+Enter", "New line (or Ctrl+O)"),
+            ("Ctrl+T", "Queue for after"), ("↑ ↓", "Prompt history"), ("Esc", "Interrupt Claude"),
+            ("Esc Esc", "Rewind"), ("Ctrl+V", "Paste an image (macOS)"),
+            ("Prefixes", None), ("/", "Commands and values"), ("@", "Mention a file"),
+            ("!", "Run shell, share output"), ("Drop a file", "Attach an image"))
+    RIGHT = (("Navigation", None), ("Ctrl+K", "Actions menu"), ("F2", "Sessions"),
+             ("F3", "Tasks and plan"), ("F4", "Files"), ("Shift+Tab", "Permission mode"),
+             ("PgUp PgDn", "Scroll"), ("Click a tool", "Output or diff"),
+             ("Text", None), ("Mouse select", "Copies it"), ("Alt+C · F8", "Copy prompt text"),
+             ("Ctrl+C", "Interrupt, or quit"), ("Ctrl+Q", "Quit"))
+
+    @staticmethod
+    def column(rows) -> Text:
+        text = Text(no_wrap=True, overflow="ellipsis")
+        for key, description in rows:
+            if description is None:
+                text.append(("\n" if text else "") + key.upper() + "\n", style="bold #d9a28c")
+            else:
+                text.append(f"  {key:<14}", style="bold #f4eee8")
+                text.append(description + "\n", style="#b7aaa1")
+        return text
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="help-card"):
+            yield Label("Keyboard shortcuts", id="help-title")
+            with Horizontal(id="help-columns"):
+                yield Static(self.column(self.LEFT), classes="help-column")
+                yield Static(self.column(self.RIGHT), classes="help-column")
+            yield Static("Esc close · Ctrl+K opens every action", id="help-footer")
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("escape", "question_mark", "enter", "q"):
+            self.dismiss(None)
+            event.stop()
+
+
+class ContextScreen(ModalScreen[None]):
+    """What fills the context window, like Claude Code's /context."""
+
+    CSS = """
+    ContextScreen { align: center middle; background: #10100fcc; }
+    #context-card { width: 80%; max-width: 96; height: auto; max-height: 90%;
+                    border: round #d97757; background: #242320; padding: 1 2; }
+    #context-footer { color: #a99e96; margin-top: 1; }
+    """
+    COLORS = ("#d97757", "#e0b875", "#8ba98b", "#7aa2c7", "#b48ead", "#d9a28c", "#a99e96")
+
+    def __init__(self, usage: dict) -> None:
+        super().__init__()
+        self.usage = usage
+
+    def render_usage(self) -> Text:
+        total, limit = self.usage.get("totalTokens") or 0, self.usage.get("maxTokens") or 0
+        text = Text.assemble(("Context window", "bold #f4eee8"),
+                             (f"  {core.pretty_model(self.usage.get('model')) or ''}\n", "#a99e96"),
+                             (f"{format_tokens(total)} of {format_tokens(limit)} tokens · "
+                              f"{self.usage.get('percentage') or 0:.0f}% used\n\n", "#d6cbc3"))
+        width = 50
+        for index, item in enumerate(sorted(self.usage.get("categories") or [],
+                                            key=lambda entry: -(entry.get("tokens") or 0))):
+            tokens = item.get("tokens") or 0
+            share = tokens / limit if limit else 0
+            filled = max(1 if tokens else 0, round(share * width))
+            text.append("█" * filled, style=self.COLORS[index % len(self.COLORS)])
+            text.append("░" * (width - filled), style="#3a3633")
+            text.append(f"  {str(item.get('name') or '?'):<22}{format_tokens(tokens):>7}  {share:5.1%}\n",
+                        style="#d6cbc3")
+        if self.usage.get("autoCompactThreshold"):
+            text.append(f"\nAuto-compact at {format_tokens(self.usage['autoCompactThreshold'])} tokens · "
+                        "/compact summarizes now", style="#a99e96")
+        return text
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="context-card"):
+            yield Static(self.render_usage())
+            yield Static("Esc close", id="context-footer")
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
+
+
 class ClaudeChatApp(App):
     TITLE = "Claude Credits CLI"
     THEME = Theme(
@@ -1076,14 +1197,14 @@ class ClaudeChatApp(App):
     #billing-status { width: auto; height: 1; }
     #main-body { height: 1fr; }
     #conversation { width: 1fr; height: 1fr; scrollbar-size: 1 1; padding: 1 2; align: center top; }
-    #startup-resume { width: 100%; max-width: 94; height: auto; margin: 1 0;
-                      padding: 1 2; border: round #845b4c; background: #242320; }
+    #startup-resume { width: 100%; max-width: 94; height: auto; margin: 1 0 0 0;
+                      padding: 0 2; border: round #6b4c40; background: #242320; }
     .startup-resume-heading { height: 1; color: #d9a28c; text-style: bold; }
-    .startup-resume-title { height: auto; color: #f4eee8; text-style: bold; margin-top: 1; }
+    .startup-resume-title { height: auto; color: #f4eee8; text-style: bold; }
     .startup-resume-path { height: auto; color: #a99e96; }
-    .startup-resume-actions { height: 3; margin-top: 1; }
-    .startup-resume-actions Button { width: auto; min-width: 17; margin-right: 1; }
-    .startup-resume-hint { height: 1; color: #a99e96; }
+    .startup-resume-actions { height: 1; margin: 1 0 0 0; }
+    .startup-resume-actions Button { width: auto; min-width: 0; height: 1; padding: 0 1; margin-right: 1; }
+    .startup-resume-hint { height: 1; color: #8f857e; }
     #slash-wrap { display: none; height: 12; max-height: 40%; align: center top; }
     #slash-wrap.visible { display: block; }
     #slash-heading { width: 88%; max-width: 132; height: 1; padding: 0 1;
@@ -1097,7 +1218,7 @@ class ClaudeChatApp(App):
     .user-label { color: #e0b875; }
     .assistant-label { color: #e58a6b; }
     .message { width: 100%; max-width: 132; height: auto; padding: 0 1; }
-    .user-message { background: #302d2a; padding: 1 1; margin-bottom: 1; }
+    .user-message { background: #302d2a; padding: 0 1; }
     .user-message MarkdownParagraph { margin: 0; }
     .assistant-message { background: transparent; }
     .message { link-color: #d9a28c; link-style: underline; }
@@ -1112,15 +1233,26 @@ class ClaudeChatApp(App):
                 background: transparent; }
     .thinking CollapsibleTitle { color: #a99e96; text-style: italic; padding: 0 1; }
     .thinking-text { color: #8f857e; text-style: italic; padding: 0 2; }
-    #composer-row { height: 5; border: round #6c4b3f; background: #242320; align: left middle; }
+    #composer-row { height: auto; max-height: 12; border: round #6c4b3f; background: #242320;
+                    align: left top; }
     #composer-row:focus-within { border: round #d97757; }
     #composer-row { border-title-color: #a99e96; border-title-align: left; }
     #composer-row.shell-mode, #composer-row.shell-mode:focus-within { border: round #d87fa6; }
-    #composer { width: 1fr; height: 100%; border: none; background: #242320; }
-    #send { width: 12; height: 3; margin: 0 1; }
-    #queue { display: none; width: 9; height: 3; margin: 0 0 0 1; }
-    #commands { width: 18; height: 3; margin: 0; }
-    #hint { height: 1; padding: 0 1; background: #242320; color: #a99e96; }
+    #prompt-mark { width: 3; height: 1; padding-left: 1; color: #d97757; text-style: bold; }
+    #composer { width: 1fr; height: auto; max-height: 10; border: none; padding: 0;
+                background: #242320; }
+    #composer-buttons { width: auto; height: 1; }
+    #composer-buttons Button { width: auto; min-width: 0; height: 1; padding: 0; margin-left: 1; }
+    #status-row Button { padding: 0; }
+    #queue { display: none; }
+    #footer-row { height: 1; padding: 0 1; }
+    #hint { width: 1fr; height: 1; color: #8f857e; overflow: hidden; }
+    #mode-hint { width: auto; height: 1; color: #8f857e; }
+    #mode-hint.active { color: #e0b875; }
+    #welcome { width: 100%; max-width: 94; height: auto; margin: 0; padding: 0 2;
+               border: round #845b4c; background: #1f1e1c; }
+    #welcome .billing-note { padding-left: 0; }
+    OptionList, OptionList:focus { border: none; }
     """
     BINDINGS = [
         Binding("ctrl+s", "send", "Send", show=False, priority=True),
@@ -1219,7 +1351,7 @@ class ClaudeChatApp(App):
         self.pending_rewind: tuple[dict, str] | None = None
 
     COMMAND_HELP = {
-        "/help": "Open the actions window", "/sessions": "Browse sessions across projects and worktrees",
+        "/help": "Show keyboard shortcuts and commands", "/sessions": "Browse sessions across projects and worktrees",
         "/resume": "Resume a session by ID", "/new": "Start a new conversation",
         "/clear": "Clear the conversation", "/model": "Choose a Claude model",
         "/effort": "Set thinking effort", "/mode": "Set permission mode",
@@ -1238,6 +1370,9 @@ class ClaudeChatApp(App):
         "/terminal": "Open the integrated command terminal",
         "/auth": "Check, add, or remove the API key",
         "/rewind": "Go back to an earlier message (Esc Esc), optionally undoing file edits",
+        "/export": "Save the conversation as Markdown and copy it",
+        "/context": "Show what fills the context window",
+        "/shortcuts": "Show keyboard shortcuts (?)",
     }
     CLAUDE_HELP = {
         "/compact": "Summarize the conversation to free context",
@@ -1251,9 +1386,9 @@ class ClaudeChatApp(App):
         "/usage": "Show Claude usage",
         "/doctor": "Check Claude installation",
     }
-    DEFAULT_HINT = "Select text: auto-copy · Alt+C/F8: copy · Ctrl+Shift+A: select all · /menu: actions · Ctrl+C: interrupt"
-    BUSY_HINT = ("Claude is working · Enter: send now (read at its next step) · Ctrl+T: queue for after"
-                 " · settings and sessions stay available · Ctrl+C: interrupt")
+    DEFAULT_HINT = "? shortcuts · / commands · @ files · ! shell · Esc Esc rewind"
+    BUSY_HINT = ("Esc interrupts · Enter sends now (read at Claude's next step) · Ctrl+T queues for after"
+                 " · settings and sessions stay available")
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -1272,12 +1407,15 @@ class ClaudeChatApp(App):
             yield OptionList(id="slash-menu")
         yield Static(id="activity")
         with Horizontal(id="composer-row"):
-            yield Composer(placeholder="Message Claude · Enter send · Shift+Enter newline",
-                           id="composer", soft_wrap=True)
-            yield Button("Menu · /menu", id="commands")
-            yield Button("Queue", id="queue", tooltip="Send after the current response (Ctrl+T)")
-            yield Button("Send", id="send", variant="primary")
-        yield Static(self.DEFAULT_HINT, id="hint")
+            yield Static("❯", id="prompt-mark")
+            yield Composer(placeholder="Message Claude…", id="composer", soft_wrap=True)
+            with Horizontal(id="composer-buttons"):
+                yield Button("☰ Menu", id="commands", tooltip="All actions (Ctrl+K)")
+                yield Button("Queue", id="queue", tooltip="Send after the current response (Ctrl+T)")
+                yield Button("Send", id="send", variant="primary", tooltip="Send (Enter)")
+        with Horizontal(id="footer-row"):
+            yield Static(self.DEFAULT_HINT, id="hint")
+            yield Static(id="mode-hint")
 
     def on_mount(self) -> None:
         self.update_status()
@@ -1295,10 +1433,19 @@ class ClaudeChatApp(App):
                 self.start_process(self._generation)
 
     def show_start_note(self) -> None:
-        self.add_note(f"Ready to chat · Claude works in {self.state.cwd}. Type /menu (or press Ctrl+K)"
-                      " to open the action menu. Drop an image file or press Ctrl+V to attach images.")
+        """A compact welcome card, in the spirit of Claude Code's."""
+        card = Vertical(id="welcome")
+        self.query_one("#conversation", VerticalScroll).mount(card)
+        card.mount(Static(Text.assemble(
+            ("✻ ", "bold #d97757"), ("Claude Credits", "bold #f4eee8"),
+            ("  ·  Claude works in ", "#a99e96"), (core.display_path(self.state.cwd), "#d6cbc3"),
+            ("\n/ commands · @ files · ! shell · ? shortcuts · Ctrl+K actions · F2 sessions\n"
+             "Drop an image or press Ctrl+V to attach it", "#8f857e"))))
         if self.starting_balance is None:
-            self.add_billing_note("Use /balance USD for a local estimate")
+            row = Horizontal(classes="billing-note tool")
+            card.mount(row)
+            row.mount(Static("Spending is tracked here; /balance USD estimates what is left · actual balance: "),
+                      Link("Console ↗", url=BILLING_URL))
 
     def offer_last_session(self) -> None:
         session_id = core.load_last_session()
@@ -1373,6 +1520,10 @@ class ClaudeChatApp(App):
         effort_switch.tooltip = f"Reasoning effort: {effort}\nClick or type /effort to change"
         self.query_one("#billing-status", Link).text = (
             "Actual balance: Console ↗" if wide else "Console ↗")
+        badge = MODE_BADGES.get(self.state.permission_mode)
+        mode_hint = self.query_one("#mode-hint", Static)
+        mode_hint.update(f"{badge or 'ask before actions'} · shift+tab")
+        mode_hint.set_class(bool(badge), "active")
         self.query_one("#send", Button).label = "Send now" if self.busy else "Send"
         self.query_one("#queue", Button).display = self.busy
         queued = len(self.queued_prompts)
@@ -1383,8 +1534,10 @@ class ClaudeChatApp(App):
                         if task.get("status") not in FINISHED_TASK_STATES]
         task_count = sum(task_kind(task) == "Task" for task in active_tasks)
         agent_count = len(active_tasks) - task_count
-        self.query_one("#tasks-switch", Button).label = (
-            f"Tasks: {task_count} · Agents: {agent_count}")
+        tasks_switch = self.query_one("#tasks-switch", Button)
+        tasks_switch.label = f"Tasks: {task_count} · Agents: {agent_count}"
+        # Only take room in the status bar when there is background work to see.
+        tasks_switch.display = bool(active_tasks or self.todos)
         self.refresh_activity()
 
     def current_title(self) -> str:
@@ -1526,6 +1679,14 @@ class ClaudeChatApp(App):
                 self.add_note("No active session yet.")
         elif action == "new":
             self.command("/new")
+        elif action == "rewind":
+            self.action_rewind()
+        elif action == "export":
+            self.export_conversation()
+        elif action == "context":
+            self.show_context()
+        elif action == "compact":
+            self.submit_prompt("/compact", "/compact")
         elif action == "new-elsewhere":
             self.push_screen(TextPrompt("Project directory for the new session",
                                         core.display_path(self.state.cwd)),
@@ -1574,6 +1735,8 @@ class ClaudeChatApp(App):
         elif action == "docs":
             self.open_url("https://aglingael.github.io/claude-credits-cli/")
         elif action == "help":
+            self.push_screen(HelpScreen())
+        elif action == "help-note":
             self.add_note("Shortcuts: Enter send · Shift+Enter newline · Ctrl+K actions · "
                           "/ commands · Tab controls · F2 sessions · Page Up/Down scroll · "
                           "Mouse selection copies automatically · Shift+arrows select prompt text · "
@@ -2135,12 +2298,10 @@ class ClaudeChatApp(App):
         composer = next(iter(self.query("#composer")), None)
         if composer is not None and composer.text.startswith("!"):
             return "! shell command · Enter runs it in the integrated terminal"
-        mode = MODE_BADGES.get(self.state.permission_mode)
-        prefix = f"{mode} (shift+tab to cycle) · " if mode else ""
         if not self.busy:
-            return prefix + self.DEFAULT_HINT
+            return self.DEFAULT_HINT
         queued = len(self.queued_prompts)
-        return prefix + self.BUSY_HINT + (f" · {queued} queued" if queued else "")
+        return self.BUSY_HINT + (f" · {queued} queued" if queued else "")
 
     def cycle_permission_mode(self) -> None:
         """Shift+Tab, as in Claude Code: manual → accept edits → plan → manual."""
@@ -2341,6 +2502,40 @@ class ClaudeChatApp(App):
             f"<bash-input>{command}</bash-input>\n<bash-stdout>{stdout[-limit:]}</bash-stdout>"
             f"<bash-stderr>{stderr[-limit:]}</bash-stderr>")
         self.update_status()
+
+    def show_context(self) -> None:
+        if not process_alive(self.state.process):
+            self.start_process(self._generation)
+        if not self.worker_request({"type": "context_usage", "detail": True}):
+            self.notify("Could not reach Claude to measure the context.")
+
+    def export_conversation(self, target: str | None = None) -> None:
+        """Save the visible conversation as Markdown in the project and copy it."""
+        if not self.state.session_id:
+            self.notify("Nothing to export yet.")
+            return
+        lines = [f"# {self.current_title()}", "",
+                 f"Session `{self.state.session_id}` · {self.state.cwd}", ""]
+        for item in history_items(self.state.session_id, limit=100_000):
+            if item[0] == "user":
+                lines += ["## You", "", item[1], ""]
+            elif item[0] == "assistant":
+                lines += [item[1], ""]
+            else:
+                summary = transcript_summary(item[1], item[2]) if item[2] else ""
+                lines.append(f"- `{tool_label(item[1], self.state.cwd)}`" + (f" → {summary}" if summary else ""))
+        text = "\n".join(lines).rstrip() + "\n"
+        path = Path(target).expanduser() if target else self.state.cwd / (
+            f"conversation-{datetime.now():%Y%m%d-%H%M}.md")
+        if not path.is_absolute():
+            path = self.state.cwd / path
+        try:
+            path.write_text(text, encoding="utf-8")
+        except OSError as error:
+            self.add_note(f"Could not export: {error}", "cost")
+            return
+        self.copy_selected(text)
+        self.add_note(f"Exported to [{path.name}]({path}) and copied to the clipboard.", "tool")
 
     def action_rewind(self) -> None:
         """Esc Esc or /rewind: go back to an earlier prompt, as in Claude Code."""
@@ -2571,6 +2766,8 @@ class ClaudeChatApp(App):
                 if isinstance(self.screen, TaskPanel) and self.screen.query("#task-list"):
                     self.screen.refresh_tasks()
         elif kind == "context_usage":
+            if event.get("detail"):
+                self.push_screen(ContextScreen(event))
             if isinstance(event.get("percentage"), (int, float)):
                 self.context_usage = event
             if event.get("model"):
@@ -3201,8 +3398,11 @@ class ClaudeChatApp(App):
     def command(self, prompt: str) -> bool:
         command, _, value = prompt.partition(" ")
         value = value.strip()
-        if command in ("/menu", "/help"):
+        if command == "/menu":
             self.action_command_menu()
+            return True
+        if command == "/help":
+            self.push_screen(HelpScreen())
             return True
         elif command == "/sessions":
             self.show_sessions(query=value)
@@ -3296,6 +3496,12 @@ class ClaudeChatApp(App):
                           "· prevents idle sleep; a closed MacBook lid can still put it to sleep.")
         elif command in ("/rewind", "/undo"):
             self.action_rewind()
+        elif command == "/export":
+            self.export_conversation(value or None)
+        elif command == "/context":
+            self.show_context()
+        elif command in ("/shortcuts", "/keys"):
+            self.push_screen(HelpScreen())
         elif command == "/session":
             self.action_chosen("session-current")
         elif command == "/fork":

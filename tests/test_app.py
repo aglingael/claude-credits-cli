@@ -749,7 +749,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             cells = list(table.query("MarkdownTableCellContents"))
             self.assertGreater(cells[2].region.width, 40)
             self.assertLess(table.region.height, 10)
-            self.assertEqual(app.query_one("#composer-row").region.height, 5)
+            self.assertEqual(app.query_one("#composer-row").region.height, 3)  # One line until it grows.
             app.action_quit()
 
     async def test_conversation_follows_bottom_until_reader_scrolls_up(self):
@@ -987,7 +987,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             menu = app.query_one("#slash-menu")
             self.assertTrue(await pilot.click(menu, offset=(5, 1)))
             await pilot.pause()
-            self.assertEqual(composer.text, "/copy ")
+            self.assertEqual(composer.text, "/context ")
             self.assertFalse(app.slash_visible)
 
             class InitializedProcess:
@@ -1785,7 +1785,7 @@ for number, line in enumerate(prompts, 1):
                 composer = app.query_one("#composer")
                 await pilot.press("shift+tab")
                 self.assertEqual(app.state.permission_mode, "acceptEdits")
-                self.assertIn("accept edits on", str(app.query_one("#hint").render()))
+                self.assertIn("accept edits on", str(app.query_one("#mode-hint").render()))
                 await pilot.press("shift+tab", "shift+tab")
                 self.assertEqual(app.state.permission_mode, "manual")
                 self.assertEqual([json.loads(line)["mode"] for line in worker.stdin.getvalue().splitlines()],
@@ -1935,6 +1935,63 @@ for number, line in enumerate(prompts, 1):
                                      {"type": "rewind_files", "message_id": ids[0]})
                     app.receive_event(worker, {"type": "control_done", "request": "rewind_files"})
                     self.assertIn("Files restored", str(app.query(".tool").last().render()))
+                    app.state.process = None
+                    app.action_quit()
+
+    async def test_menu_groups_actions_and_help_export_context_screens(self):
+        with tempfile.TemporaryDirectory() as root:
+            session_id = str(uuid.uuid4())
+            path = Path(root) / "project" / f"{session_id}.jsonl"
+            path.parent.mkdir()
+            path.write_text("\n".join(json.dumps(row) for row in [
+                {"type": "user", "message": {"content": "Ship it"}},
+                {"type": "assistant", "message": {"id": "m1", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                          "content": "built"}]}},
+                {"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": "Shipped."}]}},
+            ]), encoding="utf-8")
+            with patch.object(core, "PROJECTS", Path(root)):
+                app = ClaudeChatApp(args(cwd=root))
+                async with app.run_test(size=(120, 36)) as pilot:
+                    await pilot.pause()
+                    await pilot.press("ctrl+k")
+                    await pilot.pause()
+                    options = app.screen.query_one("#action-list")
+                    self.assertTrue(options.get_option_at_index(0).disabled)  # A category heading.
+                    self.assertEqual(app.screen.selected_action(), "new")
+                    app.screen.query_one("#action-search").value = "rewind"
+                    await pilot.pause()
+                    self.assertEqual(app.screen.selected_action(), "rewind")
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    await pilot.press("?")
+                    await pilot.pause()
+                    self.assertEqual(type(app.screen).__name__, "HelpScreen")
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    app.state.session_id = session_id
+                    with patch.object(app, "copy_selected") as copied:
+                        app.command("/export notes.md")
+                    exported = (Path(root) / "notes.md").read_text()
+                    self.assertIn("## You\n\nShip it", exported)
+                    self.assertIn("- `Bash(make)` → built", exported)
+                    self.assertIn("Shipped.", exported)
+                    copied.assert_called_once()
+                    worker = FakeWorker()
+                    app.state.process = worker
+                    app.command("/context")
+                    self.assertEqual(json.loads(worker.stdin.getvalue().splitlines()[-1]),
+                                     {"type": "context_usage", "detail": True})
+                    app.receive_event(worker, {"type": "context_usage", "detail": True, "percentage": 25.0,
+                                               "totalTokens": 50000, "maxTokens": 200000,
+                                               "categories": [{"name": "Messages", "tokens": 30000},
+                                                              {"name": "System prompt", "tokens": 20000}]})
+                    await pilot.pause()
+                    self.assertEqual(type(app.screen).__name__, "ContextScreen")
+                    rendered = str(app.screen.render_usage())
+                    self.assertIn("50.0k of 200.0k tokens · 25% used", rendered)
+                    self.assertIn("Messages", rendered)
                     app.state.process = None
                     app.action_quit()
 

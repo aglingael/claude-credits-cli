@@ -36,6 +36,8 @@ def tool_target(block: dict, cwd: Path) -> Path | None:
 
 
 def tool_label(block: dict, cwd: Path) -> str:
+    if block.get("name") == "TodoWrite":
+        return "Update plan"
     name = tool_name(str(block.get("name") or "tool"))
     target = tool_target(block, cwd)
     if target is not None:
@@ -88,9 +90,11 @@ def result_summary(block: dict, result: dict) -> str:
         written = len(str(tool_input.get("content", "")).splitlines())
         return f"Wrote {written} line{'s' * (written != 1)}"
     if name == "TodoWrite":
-        todos = tool_input.get("todos") or []
-        done = sum(isinstance(todo, dict) and todo.get("status") == "completed" for todo in todos)
-        return f"Plan updated · {done}/{len(todos)} done"
+        todos = [todo for todo in tool_input.get("todos") or [] if isinstance(todo, dict)]
+        done = sum(todo.get("status") == "completed" for todo in todos)
+        current = next((todo.get("activeForm") or todo.get("content") for todo in todos
+                        if todo.get("status") == "in_progress"), None)
+        return f"{done}/{len(todos)} done" + (f" · now: {current}" if current else "")
     if not first:
         return "Done" if name not in {"Bash", "Shell", "Grep", "Glob"} else "No output"
     summary = first[:110] + ("…" if len(first) > 110 else "")
