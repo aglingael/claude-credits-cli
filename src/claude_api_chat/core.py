@@ -34,6 +34,7 @@ PROJECTS = Path.home() / ".claude" / "projects"
 SESSION_MODES = user_data_path("claude-credits-cli") / "session-modes"
 LAST_SESSION = user_data_path("claude-credits-cli") / "last-session.json"
 MODEL_CACHE = user_data_path("claude-credits-cli") / "models.json"
+PROMPT_HISTORY = user_data_path("claude-credits-cli") / "prompt-history.jsonl"
 PERMISSION_MODES = frozenset(("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions"))
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 # Used until Claude reports its own catalog (first launch, offline start).
@@ -405,6 +406,40 @@ def save_model_catalog(models) -> list[dict]:
     except OSError:
         pass
     return models
+
+
+def load_prompt_history(cwd: Path, limit: int = 200) -> list[str]:
+    """Prompts previously sent in this project, oldest first (for Up/Down recall)."""
+    try:
+        with PROMPT_HISTORY.open(encoding="utf-8") as stream:
+            lines = stream.readlines()[-5000:]
+    except OSError:
+        return []
+    prompts = []
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and item.get("cwd") == str(cwd) and isinstance(item.get("text"), str):
+            if not prompts or prompts[-1] != item["text"]:
+                prompts.append(item["text"])
+    return prompts[-limit:]
+
+
+def save_prompt_history(cwd: Path, text: str) -> None:
+    if not text.strip() or len(text) > 20_000:
+        return
+    try:
+        PROMPT_HISTORY.parent.mkdir(parents=True, exist_ok=True)
+        with PROMPT_HISTORY.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"cwd": str(cwd), "text": text}, ensure_ascii=False) + "\n")
+        if PROMPT_HISTORY.stat().st_size > 4_000_000:
+            # Keep the file bounded: retain the most recent half.
+            lines = PROMPT_HISTORY.read_text(encoding="utf-8").splitlines(keepends=True)
+            PROMPT_HISTORY.write_text("".join(lines[len(lines) // 2:]), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def pretty_model(model_id: str | None) -> str:

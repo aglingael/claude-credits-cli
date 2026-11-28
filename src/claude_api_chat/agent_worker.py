@@ -243,6 +243,14 @@ async def run(args) -> None:
 
         async def live_control(request: dict) -> None:
             kind = request["type"]
+            if kind == "context_usage":
+                try:
+                    usage = await client.get_context_usage()
+                except Exception:
+                    return  # Informational only; older CLIs may not support it.
+                emit({"type": "context_usage", **{key: usage.get(key) for key in (
+                    "percentage", "totalTokens", "maxTokens", "model", "autoCompactThreshold")}})
+                return
             try:
                 if kind == "interrupt":
                     await client.interrupt()
@@ -276,7 +284,8 @@ async def run(args) -> None:
                     except Exception as error:
                         emit({"type": "task_error", "task_id": request.get("task_id"),
                               "error": str(error)})
-                elif request.get("type") in {"interrupt", "set_model", "set_permission_mode"}:
+                elif request.get("type") in {"interrupt", "set_model", "set_permission_mode",
+                                             "context_usage"}:
                     # Live controls run alongside the turn instead of waiting for it.
                     task = asyncio.create_task(live_control(request))
                     control_tasks.add(task)

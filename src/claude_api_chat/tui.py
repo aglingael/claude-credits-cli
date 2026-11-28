@@ -56,6 +56,9 @@ EFFORT_HELP = {"low": "Fastest answers, minimal thinking", "medium": "Balanced s
                "max": "Maximum reasoning, slowest"}
 VALUE_COMMANDS = ("/model", "/effort", "/mode")
 SPINNER = "·✢✳✶✻✽✻✶✳✢"
+MODE_BADGES = {"acceptEdits": "⏵⏵ accept edits on", "plan": "⏸ plan mode on",
+               "auto": "⏵⏵ auto mode on", "dontAsk": "⏵⏵ don't ask mode on",
+               "bypassPermissions": "⏵⏵ bypass permissions on"}
 
 
 @dataclass
@@ -247,6 +250,7 @@ class Composer(TextArea):
     """Enter sends; Shift+Enter (or Ctrl+O) inserts a newline."""
 
     BINDINGS = [
+        Binding("shift+tab", "cycle_mode", "Cycle permission mode", show=False),
         Binding("alt+c,ctrl+shift+c,f8", "copy", "Copy selected prompt", show=False),
         Binding("ctrl+shift+a", "select_all", "Select entire prompt", show=False),
     ]
@@ -268,6 +272,9 @@ class Composer(TextArea):
                 self.app.attach_image(path)
             event.prevent_default()
             event.stop()
+
+    def action_cycle_mode(self) -> None:
+        self.app.cycle_permission_mode()
 
     def action_paste(self) -> None:
         # Ctrl+V: the terminal itself cannot paste a clipboard image as text.
@@ -1061,6 +1068,7 @@ class ClaudeChatApp(App):
     #composer-row { height: 5; border: round #6c4b3f; background: #242320; align: left middle; }
     #composer-row:focus-within { border: round #d97757; }
     #composer-row { border-title-color: #a99e96; border-title-align: left; }
+    #composer-row.shell-mode, #composer-row.shell-mode:focus-within { border: round #d87fa6; }
     #composer { width: 1fr; height: 100%; border: none; background: #242320; }
     #send { width: 12; height: 3; margin: 0 1; }
     #queue { display: none; width: 9; height: 3; margin: 0 0 0 1; }
@@ -1112,13 +1120,16 @@ class ClaudeChatApp(App):
         self._started_at = 0.0
         self._streamed = False
         self._tools: dict[str, str] = {}
-        self.prompt_history: list[str] = []
+        # Up/Down recall, kept per project across runs.
+        self.prompt_history: list[str] = core.load_prompt_history(self.state.cwd)
         self.history_index: int | None = None
         self.history_draft = ""
         self.slash_visible = False
         self.slash_dismissed = False
         self.slash_dismissed_text = ""
         self.slash_matches: list[str] = []
+        self.slash_choices: list[tuple[str, bool]] = []
+        self.file_index: tuple[Path | None, float, list[str]] = (None, 0.0, [])
         self.sdk_commands: set[str] = set()
         self.sdk_descriptions: dict[str, str] = {}
         self.terminal_commands: set[str] = set()
@@ -1154,6 +1165,7 @@ class ClaudeChatApp(App):
         self.turn_tokens = 0
         self.message_tokens = 0
         self.running_tools: dict[str, str] = {}
+        self.context_usage: dict | None = None
 
     COMMAND_HELP = {
         "/help": "Open the actions window", "/sessions": "Browse sessions across projects and worktrees",
@@ -1275,6 +1287,10 @@ class ClaudeChatApp(App):
                    if self.starting_balance is not None else "")
         working = sum(run.busy for run in self.background_runs)
         background = f"  ·  ▶ {working} working in background" if working else ""
+        if self.context_usage:
+            percent = round(self.context_usage["percentage"])
+            context = f"{'⚠ ' if percent >= 80 else ''}ctx {percent}%"
+            background = f"  ·  {context}" + background
         if self.size.width < 120:
             status = (f"📁 {middle_ellipsis(cwd.name or str(cwd), 24)}  ·  {session}  ·  "
                       f"${self.tool_spend:.4f}" + (f"  ·  ▶ {working} bg" if working else ""))
@@ -1497,6 +1513,8 @@ class ClaudeChatApp(App):
                           "Alt+C or F8 copies it · Ctrl+Shift+A selects all · "
                           "Drop an image file or Ctrl+V (macOS) attaches an image · "
                           "While Claude works: Enter sends now, Ctrl+T queues for after · "
+                          "Shift+Tab cycles permission modes · @ mentions files · !cmd runs a shell command · "
+                          "Esc interrupts · "
                           "Ctrl+C interrupt (twice to force) or quit when idle · Ctrl+Q quit")
 
     def set_permission_mode(self, mode: str | None) -> None:
@@ -1553,7 +1571,7 @@ class ClaudeChatApp(App):
             self.apply_setting("effort", None if value == "default" else value)
         self.query_one("#composer", Composer).focus()
 
-    def apply_setting(self, field: str, value: str | None) -> None:
+    def apply_setting(self, field: str, value: str | None, quiet: bool = False) -> None:
         """Change model, effort, or permissions without cutting off any work."""
         if getattr(self.state, field) == value:
             return
@@ -1568,7 +1586,8 @@ class ClaudeChatApp(App):
                 {"type": "set_permission_mode", "mode": value} if field == "permission_mode" else None)
         if live is not None and self.worker_request(live):
             # Claude Code switches these on the running session, even mid-response.
-            self.add_note(f"{label}: {shown} · applied now")
+            if not quiet:
+                self.add_note(f"{label}: {shown} · applied now")
         else:
             self.restart_worker(f"{label}: {shown}")
         self.update_status()
@@ -1919,8 +1938,17 @@ class ClaudeChatApp(App):
         if event.text_area.id == "composer":
             self.refresh_slash()
 
-    def slash_suggestions(self, prompt: str) -> list[tuple[str, str]]:
-        """Commands matching a partial command, or values for /model, /effort, /mode."""
+    def slash_suggestions(self, prompt: str) -> list[tuple[str, str, str, bool]]:
+        """Completions as (shown, description, replacement text, keep the menu open).
+
+        Commands matching a partial command, values for /model, /effort, /mode,
+        or project files after @.
+        """
+        mention = re.search(r"(?:^|\s)@([^\s@]*)$", prompt)
+        if mention and not (prompt.startswith("/") and " " not in prompt):
+            return self.mention_suggestions(prompt, mention.group(1))
+        if "\n" in prompt or not prompt.startswith("/"):
+            return []
         command, space, value = prompt.partition(" ")
         if space:
             if command not in VALUE_COMMANDS or " " in value:
@@ -1928,7 +1956,8 @@ class ClaudeChatApp(App):
             choices = (self.model_choices() if command == "/model" else
                        self.effort_choices() if command == "/effort" else
                        [(mode, title, description) for mode, title, description in ModePicker.MODES])
-            return [(f"{command} {choice}", f"{title} · {description}" if description else title)
+            return [(f"{command} {choice}", f"{title} · {description}" if description else title,
+                     f"{command} {choice}", False)
                     for choice, title, description in choices
                     if choice.casefold().startswith(value.casefold())]
         commands = set(self.COMMAND_HELP) | set(self.CLAUDE_HELP) | (self.sdk_commands - {"/artifacts"})
@@ -1945,29 +1974,72 @@ class ClaudeChatApp(App):
                            or self.CLAUDE_HELP.get(command) or "Claude command")
             if command in self.terminal_commands and command not in self.COMMAND_HELP:
                 description = "Claude terminal command · may require Claude CLI"
-            suggestions.append((command, description))
+            # /model, /effort, and /mode stay open to list their values.
+            suggestions.append((command, description, command + " ", command in VALUE_COMMANDS))
         return suggestions
+
+    def project_files(self) -> list[str]:
+        """Project files and folders for @ mentions, refreshed every 30 seconds."""
+        cwd, cached_at, files = self.file_index
+        if cwd == self.state.cwd and time.monotonic() - cached_at < 30:
+            return files
+        names: list[str] = []
+        try:
+            listing = subprocess.run(
+                ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+                cwd=self.state.cwd, capture_output=True, text=True, timeout=3)
+            if listing.returncode == 0:
+                names = listing.stdout.splitlines()[:50_000]
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if not names:  # Not a Git repository: walk it, skipping bulky folders.
+            skip = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next"}
+            for root, folders, filenames in os.walk(self.state.cwd):
+                folders[:] = sorted(folder for folder in folders if folder not in skip)
+                base = Path(root).relative_to(self.state.cwd)
+                names += [(base / name).as_posix() for name in sorted(filenames)]
+                if len(names) > 20_000:
+                    break
+        folders = {parent.as_posix() + "/" for name in names for parent in Path(name).parents
+                   if parent != Path(".")}
+        files = sorted(folders) + names
+        self.file_index = (self.state.cwd, time.monotonic(), files)
+        return files
+
+    def mention_suggestions(self, prompt: str, query: str) -> list[tuple[str, str, str, bool]]:
+        needle = query.casefold()
+        ranked = sorted(
+            (path for path in self.project_files() if needle in path.casefold()),
+            key=lambda path: (not Path(path.rstrip("/")).name.casefold().startswith(needle),
+                              path.count("/"), len(path)))[:60]
+        before = prompt[:len(prompt) - len(query) - 1]
+        return [("@" + path, "folder" if path.endswith("/") else "file",
+                 f"{before}@{path}" + ("" if path.endswith("/") else " "), path.endswith("/"))
+                for path in ranked]
 
     def refresh_slash(self) -> None:
         prompt = self.query_one("#composer", Composer).text
+        self.query_one("#composer-row", Horizontal).set_class(prompt.startswith("!"), "shell-mode")
         if self.slash_dismissed and prompt != self.slash_dismissed_text:
             self.slash_dismissed = False
-        suggestions = ([] if self.slash_dismissed or "\n" in prompt or not prompt.startswith("/")
-                       else self.slash_suggestions(prompt))
+        suggestions = [] if self.slash_dismissed else self.slash_suggestions(prompt)
         menu = self.query_one("#slash-menu", OptionList)
         menu.clear_options()
-        self.slash_matches = [text for text, _ in suggestions]
-        width = max(20, max((len(text) for text in self.slash_matches), default=0) + 1)
-        for text, description in suggestions:
-            menu.add_option(Option(f"{text:<{width}} {description[:95]}"))
+        self.slash_matches = [shown for shown, _, _, _ in suggestions]
+        self.slash_choices = [(replacement, keep_open) for _, _, replacement, keep_open in suggestions]
+        width = max(20, min(60, max((len(text) for text in self.slash_matches), default=0) + 1))
+        for shown, description, _, _ in suggestions:
+            menu.add_option(Option(f"{middle_ellipsis(shown, width):<{width}} {description[:95]}"))
         self.slash_visible = bool(suggestions)
         self.query_one("#slash-wrap", Vertical).set_class(self.slash_visible, "visible")
         if suggestions:
             menu.highlighted = 0
-            kind = "values" if " " in prompt else "commands"
+            kind = ("files" if suggestions[0][0].startswith("@") else
+                    "values" if " " in prompt else "commands")
             status = (f"{len(suggestions)} {kind} · ↑↓ navigate · Page Up/Down scroll · "
                       "Enter/Tab insert into the prompt"
-                      + (" · loading Claude commands…" if not self.command_catalog_ready else ""))
+                      + (" · loading Claude commands…" if not self.command_catalog_ready
+                         and kind == "commands" else ""))
             self.query_one("#hint", Static).update(status)
         else:
             self.query_one("#hint", Static).update(self.idle_hint())
@@ -1993,30 +2065,43 @@ class ClaudeChatApp(App):
             self.move_slash(-8)
 
     def idle_hint(self) -> str:
+        composer = next(iter(self.query("#composer")), None)
+        if composer is not None and composer.text.startswith("!"):
+            return "! shell command · Enter runs it in the integrated terminal"
+        mode = MODE_BADGES.get(self.state.permission_mode)
+        prefix = f"{mode} (shift+tab to cycle) · " if mode else ""
         if not self.busy:
-            return self.DEFAULT_HINT
+            return prefix + self.DEFAULT_HINT
         queued = len(self.queued_prompts)
-        return self.BUSY_HINT + (f" · {queued} queued" if queued else "")
+        return prefix + self.BUSY_HINT + (f" · {queued} queued" if queued else "")
+
+    def cycle_permission_mode(self) -> None:
+        """Shift+Tab, as in Claude Code: manual → accept edits → plan → manual."""
+        order = ("manual", "acceptEdits", "plan")
+        current = self.state.permission_mode
+        target = order[(order.index(current) + 1) % len(order)] if current in order else "manual"
+        self.apply_setting("permission_mode", target, quiet=True)
+        self.notify(f"Permission mode: {MODE_BADGES.get(target) or 'manual approval'}", timeout=2)
 
     def highlighted_slash(self) -> str | None:
+        """The text the highlighted completion would produce, without trailing space."""
         selected = self.query_one("#slash-menu", OptionList).highlighted
-        return self.slash_matches[selected] if selected is not None and \
-            0 <= selected < len(self.slash_matches) else None
+        return self.slash_choices[selected][0].rstrip() if selected is not None and \
+            0 <= selected < len(self.slash_choices) else None
 
     def choose_slash(self, index: int | None = None) -> None:
         menu = self.query_one("#slash-menu", OptionList)
         selected = menu.highlighted if index is None else index
-        if selected is None or not 0 <= selected < len(self.slash_matches):
+        if selected is None or not 0 <= selected < len(self.slash_choices):
             return
-        choice = self.slash_matches[selected]
+        text, keep_open = self.slash_choices[selected]
         self.hide_slash()
         composer = self.query_one("#composer", Composer)
         # Insert, never run: the user may still add arguments before sending.
-        text = choice if " " in choice else choice + " "
         composer.load_text(text)
         composer.move_cursor(composer.document.end)
-        if choice not in VALUE_COMMANDS:
-            # Keep the menu closed for this text; /model etc. go on to list values.
+        if not keep_open:
+            # Keep the menu closed for this text; /model etc. and folders list more.
             self.slash_dismissed_text = text
         composer.focus()
 
@@ -2093,10 +2178,15 @@ class ClaudeChatApp(App):
                 return
         if not self.prompt_history or self.prompt_history[-1] != prompt:
             self.prompt_history.append(prompt)
+            core.save_prompt_history(self.state.cwd, prompt)
         self.history_index = None
         self.history_draft = ""
         composer.clear()
         self.hide_slash()
+        if prompt.startswith("!") and prompt[1:].strip():
+            # As in Claude Code: !command runs a shell command directly.
+            self.open_terminal(prompt[1:].strip(), auto_run=True)
+            return
         # Local commands (sessions, settings, panels…) work even while Claude answers.
         if isinstance(content, str) and "\n" not in prompt and prompt.startswith("/") \
                 and self.command(prompt):
@@ -2295,6 +2385,12 @@ class ClaudeChatApp(App):
                 self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
                 if isinstance(self.screen, TaskPanel) and self.screen.query("#task-list"):
                     self.screen.refresh_tasks()
+        elif kind == "context_usage":
+            if isinstance(event.get("percentage"), (int, float)):
+                self.context_usage = event
+            if event.get("model"):
+                self.active_model = event["model"]
+            self.update_status()
         elif kind == "control_error":
             self.add_note(f"Could not apply {event.get('request', 'the change')} live: "
                           f"{event.get('error', 'unknown error')}", "cost")
@@ -2369,7 +2465,7 @@ class ClaudeChatApp(App):
                     self._tools.pop(tool_id, None)
                     self.running_tools.pop(tool_id, None)
                     line = self._tool_lines.pop(tool_id, None)
-                    if line is not None and line.is_mounted:
+                    if line is not None:
                         line.finish(block)
         elif kind == "result":
             if not self.busy:
@@ -2399,7 +2495,7 @@ class ClaudeChatApp(App):
                 self.close_segment()
             self.last_response = self.turn_text
             for line in self._tool_lines.values():
-                if line.state == "running" and line.is_mounted:
+                if line.state == "running":
                     line.finish({"is_error": interrupted, "content": "Interrupted" if interrupted else ""})
             self._tool_lines.clear()
             self.running_tools.clear()
@@ -2425,6 +2521,9 @@ class ClaudeChatApp(App):
                     parts.append(f"session total ${cost:.4f}")
             # One quiet line per response; the balance link stays in the status bar.
             self.add_note("◈ " + "  ·  ".join(parts), "cost")
+            self.worker_request({"type": "context_usage"})
+            if time.monotonic() - self._started_at > 30 and not interrupted:
+                self.bell()  # Long work finished: tell the user, who may be elsewhere.
             self.busy = False
             if self.restart_after_turn and not self.has_running_work():
                 # Settings that need a fresh Claude process (effort, connectors…).
@@ -2578,7 +2677,9 @@ class ClaudeChatApp(App):
 
     def refresh_activity(self) -> None:
         """Claude Code-style live line: what Claude does, for how long, and the plan."""
-        activity = self.query_one("#activity", Static)
+        activity = next(iter(self.query("#activity")), None)
+        if activity is None:  # Screen still mounting or already closing.
+            return
         if not self.busy:
             if activity.has_class("visible"):
                 activity.remove_class("visible")
@@ -3075,6 +3176,7 @@ class ClaudeChatApp(App):
         self.state.effort = self.state.default_effort
         self.initial_session = None
         self.active_model = None
+        self.context_usage = None
         self.restart_after_turn = False
         self.background_tasks = {}
         sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
@@ -3083,6 +3185,7 @@ class ClaudeChatApp(App):
         if cwd is not None and cwd != self.state.cwd:
             self.state.cwd = cwd
             sidebar.set_root(cwd)
+            self.prompt_history = core.load_prompt_history(cwd)
             self.reload_command_catalog()
         area = self.query_one("#conversation", ConversationScroll)
         area.remove_children()
@@ -3134,6 +3237,8 @@ class ClaudeChatApp(App):
         elif info and info.cwd and Path(info.cwd).is_dir():
             self.state.cwd = Path(info.cwd)
         sidebar.set_root(self.state.cwd)
+        self.prompt_history = core.load_prompt_history(self.state.cwd)
+        self.context_usage = None
         if run:
             # Reattach to the process that kept working in the background.
             self.state.process = run.process

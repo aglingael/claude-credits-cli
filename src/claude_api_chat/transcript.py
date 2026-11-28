@@ -13,6 +13,7 @@ from . import core
 
 FILE_TOOLS = {"Read", "Edit", "MultiEdit", "Write", "NotebookEdit"}
 TODO_MARKS = {"completed": "☑", "in_progress": "◐", "pending": "☐"}
+MAX_DETAIL_LINES = 40
 INTERNAL_PREFIXES = ("<local-command", "<task-notification>", "<system-reminder>", "<command-name>")
 
 
@@ -109,8 +110,36 @@ def todo_lines(todos) -> list[Text]:
     return rows
 
 
+def tool_details(block: dict, result: dict | None) -> list[Text]:
+    """What a click reveals: the diff of an edit, or the output of a command."""
+    name = block.get("name")
+    tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+    rows: list[Text] = []
+    if name in {"Edit", "MultiEdit"}:
+        edits = tool_input.get("edits") or [tool_input]
+        for edit in edits if isinstance(edits, list) else []:
+            if not isinstance(edit, dict):
+                continue
+            rows += [Text(f"- {line}", style="#c76d65") for line in str(edit.get("old_string", "")).splitlines()]
+            rows += [Text(f"+ {line}", style="#8ba98b") for line in str(edit.get("new_string", "")).splitlines()]
+    elif name == "Write":
+        rows = [Text(f"+ {line}", style="#8ba98b") for line in str(tool_input.get("content", "")).splitlines()]
+    elif name != "Read" and result is not None:
+        rows = [Text(line, style="#c76d65" if result.get("is_error") else "#b7aaa1")
+                for line in result_text(result.get("content")).rstrip().splitlines()]
+        if len(rows) <= 1:
+            return []  # The ⎿ summary already shows a single line.
+    if len(rows) > MAX_DETAIL_LINES:
+        hidden = len(rows) - MAX_DETAIL_LINES
+        rows = rows[:MAX_DETAIL_LINES] + [Text(f"… {hidden} more lines", style="italic #8f857e")]
+    return rows
+
+
 class ToolLine(Static):
-    """One tool call: running, then finished with a one-line result."""
+    """One tool call: running, then finished with a one-line result.
+
+    Clicking reveals details (diff or output) or, for a file read, previews it.
+    """
 
     DEFAULT_CSS = """
     ToolLine { width: 100%; max-width: 132; height: auto; padding-left: 1; color: #a99e96; }
@@ -123,9 +152,16 @@ class ToolLine(Static):
         self.path = tool_target(block, cwd)
         self.summary = ""
         self.state = "running"
-        super().__init__(self.describe(), classes="clickable" if self.path else "")
-        if self.path:
-            self.tooltip = f"Click to preview {self.path}"
+        self.result: dict | None = None
+        self.expanded = False
+        super().__init__(self.describe())
+        self.refresh_hint()
+
+    def refresh_hint(self) -> None:
+        has_details = bool(tool_details(self.block, self.result))
+        self.set_class(has_details or self.path is not None, "clickable")
+        self.tooltip = ("Click to show or hide details" if has_details else
+                        f"Click to preview {self.path}" if self.path else None)
 
     def describe(self) -> Text:
         mark, style = {"running": ("○", "#a99e96"), "done": ("●", "#8ba98b"),
@@ -135,15 +171,25 @@ class ToolLine(Static):
         if self.summary:
             line.append("\n  ⎿  ", style="#6f6660")
             line.append(self.summary, style="#c76d65" if self.state == "error" else "#a99e96")
+        if self.expanded:
+            for row in tool_details(self.block, self.result):
+                line.append("\n     ")
+                line.append_text(row)
         return line
 
     def finish(self, result: dict) -> None:
         self.state = "error" if result.get("is_error") else "done"
+        self.result = result
         self.summary = result_summary(self.block, result)
         self.update(self.describe())
+        self.refresh_hint()
 
     def on_click(self, event: events.Click) -> None:
-        if self.path and self.path.is_file():
+        if tool_details(self.block, self.result):
+            self.expanded = not self.expanded
+            self.update(self.describe())
+            event.stop()
+        elif self.path and self.path.is_file():
             self.app.open_project_file(self.path)
             event.stop()
 

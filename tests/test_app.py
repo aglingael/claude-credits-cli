@@ -265,6 +265,9 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         model_cache = patch.object(core, "MODEL_CACHE", Path(storage.name) / "models.json")
         model_cache.start()
         self.addCleanup(model_cache.stop)
+        prompt_history = patch.object(core, "PROMPT_HISTORY", Path(storage.name) / "history.jsonl")
+        prompt_history.start()
+        self.addCleanup(prompt_history.stop)
 
     async def test_last_session_shortcut_keeps_new_chat_until_selected(self):
         with tempfile.TemporaryDirectory() as root, \
@@ -582,7 +585,10 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             worker = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
             app.state.process = worker
             app.open_terminal("echo terminal-ok", auto_run=True)
-            await pilot.pause()
+            for _ in range(40):  # Slow CI runners need more than one refresh.
+                await pilot.pause(0.05)
+                if app.terminal_runs:
+                    break
             self.assertIsInstance(app.screen, TerminalPanel)
             self.assertEqual(len(app.terminal_runs), 1)
             run_id = next(iter(app.terminal_runs))
@@ -1285,7 +1291,8 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as root:
             worker = Path(root) / "fake_worker.py"
             worker.write_text('''import json, sys
-for number, line in enumerate(sys.stdin, 1):
+prompts = (line for line in sys.stdin if json.loads(line).get("type") == "user")
+for number, line in enumerate(prompts, 1):
     print(json.dumps({"type": "system", "session_id": "11111111-1111-1111-1111-111111111111"}), flush=True)
     print(json.dumps({"type": "stream_event", "event": {"delta": {
         "type": "text_delta", "text": f"**Response {number}**"}}}), flush=True)
@@ -1731,6 +1738,75 @@ for number, line in enumerate(sys.stdin, 1):
                          "boom")
         self.assertEqual(result_summary({"name": "Bash"}, {"content": ""}), "No output")
 
+    async def test_claude_code_shortcuts_mode_cycle_shell_and_mentions(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "src").mkdir()
+            (Path(root) / "src" / "calc.py").write_text("x = 1\n")
+            (Path(root) / "README.md").write_text("hi\n")
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(120, 30)) as pilot:
+                await pilot.pause()
+                worker = FakeWorker()
+                app.state.process = worker
+                composer = app.query_one("#composer")
+                await pilot.press("shift+tab")
+                self.assertEqual(app.state.permission_mode, "acceptEdits")
+                self.assertIn("accept edits on", str(app.query_one("#hint").render()))
+                await pilot.press("shift+tab", "shift+tab")
+                self.assertEqual(app.state.permission_mode, "manual")
+                self.assertEqual([json.loads(line)["mode"] for line in worker.stdin.getvalue().splitlines()],
+                                 ["acceptEdits", "plan", "manual"])
+                await pilot.press("f", "i", "x", "space", "@", "s", "r")
+                await pilot.pause()
+                self.assertEqual(app.slash_matches[:2], ["@src/", "@src/calc.py"])
+                await pilot.press("down", "enter")
+                await pilot.pause()
+                self.assertEqual(composer.text, "fix @src/calc.py ")
+                self.assertFalse(app.slash_visible)
+                composer.load_text("!echo hello")
+                await pilot.pause()
+                self.assertTrue(app.query_one("#composer-row").has_class("shell-mode"))
+                with patch.object(app, "open_terminal") as open_terminal:
+                    app.action_send()
+                open_terminal.assert_called_once_with("echo hello", auto_run=True)
+                self.assertEqual(core.load_prompt_history(app.state.cwd), ["!echo hello"])
+                app.state.process = None
+                app.action_quit()
+            reopened = ClaudeChatApp(args(cwd=root))
+            async with reopened.run_test(size=(120, 30)) as pilot:
+                await pilot.pause()
+                await pilot.press("up")
+                self.assertEqual(reopened.query_one("#composer").text, "!echo hello")
+                reopened.action_quit()
+
+    async def test_context_usage_and_expandable_tool_details(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            app.query_one("#composer").insert("go")
+            app.action_send()
+            app.receive_event(worker, {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "make test"}}]}})
+            app.receive_event(worker, {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "b1", "content": "ok\n3 passed"}]}})
+            app.receive_event(worker, {"type": "result", "result": "Done.", "total_cost_usd": 0.01})
+            self.assertEqual(json.loads(worker.stdin.getvalue().splitlines()[-1]), {"type": "context_usage"})
+            app.receive_event(worker, {"type": "context_usage", "percentage": 84.2,
+                                       "model": "claude-opus-5-5"})
+            self.assertIn("⚠ ctx 84%", str(app.query_one("#status").render()))
+            line = app.query_one(ToolLine)
+            await pilot.pause()
+            await pilot.click(line)
+            await pilot.pause()
+            self.assertIn("3 passed", str(line.render()))
+            await pilot.click(line)
+            await pilot.pause()
+            self.assertNotIn("3 passed", str(line.render()))
+            app.state.process = None
+            app.action_quit()
+
 
 class FakeWorker:
     """Stand-in for a live worker process."""
@@ -1892,6 +1968,50 @@ class WorkerAndModelHelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [("query", "long task"), ("query", "and this too"),
                                  ("mode", "default"), ("model", "opus"), ("interrupt",)])
         self.assertIn({"type": "control_done", "request": "interrupt"}, events)
+
+    async def test_worker_reports_context_usage(self):
+        events = []
+
+        class FakeClient:
+            def __init__(self, options):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            async def get_server_info(self):
+                return {}
+
+            async def get_context_usage(self):
+                return {"percentage": 12.5, "totalTokens": 25000, "maxTokens": 200000,
+                        "model": "claude-opus-5-5", "gridRows": [[{"big": "x" * 1000}]]}
+
+        lines = ['{"type":"context_usage"}']
+
+        class Input:
+            def readline(self):
+                if lines:
+                    return lines.pop(0) + "\n"
+                threading.Event().wait(60)
+                return ""
+
+        with patch.object(agent_worker, "ClaudeSDKClient", FakeClient), \
+             patch.object(agent_worker, "emit", events.append), \
+             patch.object(sys, "stdin", Input()):
+            task = asyncio.create_task(agent_worker.run(args(
+                cwd=str(Path.cwd()), resume=None, permission_mode="manual")))
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                if any(event["type"] == "context_usage" for event in events):
+                    break
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        usage = next(event for event in events if event["type"] == "context_usage")
+        self.assertEqual((usage["percentage"], usage["model"]), (12.5, "claude-opus-5-5"))
+        self.assertNotIn("gridRows", usage)
 
 
 if __name__ == "__main__":
