@@ -349,7 +349,8 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                     lambda command: runner.start(command, origin="claude",
                                                  on_complete=notify))
             tool = {item.name: item for item in available}["run_terminal"]
-            response = await tool.handler({"command": "sleep 0.2; echo completed"})
+            response = await tool.handler({"command":
+                "python -c \"import time; time.sleep(0.2); print('completed')\""})
             self.assertIn("started", response["content"][0]["text"])
             self.assertFalse(completed)
             for _ in range(50):
@@ -371,7 +372,8 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             async def completed(result):
                 results.append(result)
 
-            first = runner.start("sleep 0.2; echo first", on_complete=completed)
+            first = runner.start("python -c \"import time; time.sleep(0.2); print('first')\"",
+                                 on_complete=completed)
             second = runner.start("echo second", on_complete=completed)
             for _ in range(60):
                 if len(results) == 2:

@@ -6,6 +6,7 @@ import asyncio
 import os
 from pathlib import Path
 import signal
+import subprocess
 from typing import Awaitable, Callable
 from uuid import uuid4
 
@@ -88,7 +89,8 @@ class TerminalRunner:
             if os.name == "posix":
                 os.killpg(process.pid, signal.SIGTERM)
             else:
-                process.terminate()
+                subprocess.Popen(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     async def close(self) -> None:
         self.closing = True
@@ -103,5 +105,7 @@ class TerminalRunner:
                         if os.name == "posix":
                             os.killpg(process.pid, signal.SIGKILL)
                         else:
-                            process.kill()
+                            subprocess.Popen(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                             stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL)
                 await asyncio.gather(*self.jobs, return_exceptions=True)
