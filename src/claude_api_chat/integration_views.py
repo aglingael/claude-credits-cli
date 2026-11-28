@@ -20,10 +20,11 @@ from textual.widgets.option_list import Option
 class McpPanel(ModalScreen[tuple[str, str | None] | None]):
     CSS = """
     McpPanel { align: center middle; background: #10100fcc; }
-    #mcp-card { width: 88%; max-width: 130; height: 76%; border: round #d97757;
+    #mcp-card { width: 88%; max-width: 130; height: auto; max-height: 80%; border: round #d97757;
                 background: #242320; padding: 1 2; }
-    #mcp-list { height: 1fr; background: #242320; }
-    #mcp-detail { height: 6; color: #c9beb5; margin: 1 0; }
+    #mcp-list { height: 9; background: #242320; }
+    #mcp-list > .option-list--option-highlighted { background: #704b3e; color: #fff4eb; text-style: bold; }
+    #mcp-detail { height: 5; color: #c9beb5; margin: 1 0; }
     .mcp-buttons { height: auto; }
     .mcp-buttons Button { margin: 0 1 1 0; min-width: 12; }
     """
@@ -63,10 +64,16 @@ class McpPanel(ModalScreen[tuple[str, str | None] | None]):
         options = self.query_one("#mcp-list", OptionList)
         options.clear_options()
         if servers:
-            options.add_options(Option(f"{'●' if item.get('status') in ('connected', 'ready') else '○'}  "
-                                       f"{item.get('name', '?'):25}  {item.get('status', '?'):12}  "
-                                       f"{len(item.get('tools', []))} tools",
-                                       id=item.get("name", "?")) for item in servers)
+            entries = []
+            for item in servers:
+                healthy = item.get("status") in ("connected", "ready")
+                label = Text()
+                label.append("●  " if healthy else "○  ", style="#7cc998" if healthy else "#d9a66a")
+                label.append(f"{item.get('name', '?'):25}", style="bold #f1e9e2")
+                label.append(f"  {item.get('status', '?'):12}", style="#7cc998" if healthy else "#d9a66a")
+                label.append(f"  {len(item.get('tools', []))} tools", style="#b8ada5")
+                entries.append(Option(label, id=item.get("name", "?")))
+            options.add_options(entries)
             names = {item.get("name") for item in servers}
             self.selected = self.selected if self.selected in names else servers[0].get("name")
             options.highlighted = next((i for i, item in enumerate(servers)
