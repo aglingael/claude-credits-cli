@@ -6,6 +6,7 @@ import shlex
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 import uuid
@@ -471,15 +472,23 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 sidebar = app.query_one("#workspace-sidebar", WorkspaceSidebar)
                 self.assertTrue(sidebar.has_class("visible"))
                 self.assertEqual(sidebar.mode, "tasks")
+                app.background_tasks["agent-1"]["started_at"] = time.time() - 125
+                app.refresh_task_timers()
+                self.assertIn("2m", str(sidebar.query_one("#workspace-task-list").get_option_at_index(0).prompt))
+                stop_button = sidebar.query_one("#workspace-stop-task")
+                self.assertFalse(stop_button.disabled)
+                await pilot.click("#workspace-stop-task")
+                self.assertEqual(json.loads(process.stdin.getvalue().splitlines()[0])["task_id"], "agent-1")
                 await pilot.click("#workspace-expand")
                 await pilot.pause()
                 self.assertIsInstance(app.screen, TaskPanel)
                 self.assertIn("Agent", str(app.screen.query_one("#task-list").get_option_at_index(0).prompt))
                 await pilot.click("#stop-task")
-                self.assertEqual(json.loads(process.stdin.getvalue())["task_id"], "agent-1")
+                self.assertEqual(json.loads(process.stdin.getvalue().splitlines()[-1])["task_id"], "agent-1")
                 app.receive_event(process, {"type": "task_updated", "task_id": "agent-1",
                                             "patch": {"status": "killed"}})
                 self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks 0/1")
+                self.assertTrue(stop_button.disabled)
                 app.state.process = None
                 await pilot.press("escape")
                 app.action_files()

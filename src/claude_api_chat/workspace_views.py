@@ -380,6 +380,8 @@ class WorkspaceSidebar(Vertical):
     #workspace-linked { display: none; height: 2; color: #d9a28c; overflow: hidden; }
     #workspace-link-actions { display: none; height: 3; }
     #workspace-link-actions Button { width: 1fr; min-width: 0; margin-right: 1; }
+    #workspace-stop-task { display: none; width: 1fr; height: 3; margin-bottom: 1;
+                           background: #713e34; color: #fff4eb; }
     #workspace-actions { height: 3; }
     #workspace-actions Button { width: 1fr; min-width: 0; margin-right: 1; }
     """
@@ -390,6 +392,7 @@ class WorkspaceSidebar(Vertical):
         self.tasks = tasks
         self.mode: str | None = None
         self.ids: list[str] = []
+        self.stopping_ids: set[str] = set()
         self.linked_file: Path | None = None
 
     def compose(self) -> ComposeResult:
@@ -405,6 +408,7 @@ class WorkspaceSidebar(Vertical):
             yield Button("Preview", id="workspace-preview-link")
             yield Button("Open", id="workspace-open-link")
             yield Button("Reveal", id="workspace-reveal-link")
+        yield Button("Stop selected task", id="workspace-stop-task", variant="error")
         with Horizontal(id="workspace-actions"):
             yield Button("Expand", id="workspace-expand")
             yield Button("Hide", id="workspace-hide")
@@ -424,6 +428,7 @@ class WorkspaceSidebar(Vertical):
         files = self.query_one("#workspace-file-tree", ProjectTree)
         tasks.display = mode == "tasks"
         files.display = mode == "files"
+        self.query_one("#workspace-stop-task", Button).display = mode == "tasks"
         self.query_one("#workspace-heading", Label).update(
             "Background tasks & agents" if mode == "tasks" else "Project files")
         self.query_one("#workspace-note", Static).update(
@@ -479,6 +484,9 @@ class WorkspaceSidebar(Vertical):
 
     def refresh_tasks(self) -> None:
         options = self.query_one("#workspace-task-list", OptionList)
+        self.stopping_ids = {task_id for task_id in self.stopping_ids
+                             if task_id in self.tasks and
+                             self.tasks[task_id].get("status") not in FINISHED_TASK_STATES}
         selected = self.ids[options.highlighted] if options.highlighted is not None and 0 <= options.highlighted < len(self.ids) else None
         self.ids = sorted(self.tasks, key=lambda key: (
             self.tasks[key].get("status") in FINISHED_TASK_STATES, key))
@@ -493,11 +501,17 @@ class WorkspaceSidebar(Vertical):
 
     def update_task_note(self) -> None:
         index = self.query_one("#workspace-task-list", OptionList).highlighted
+        stop_button = self.query_one("#workspace-stop-task", Button)
         if index is None or not 0 <= index < len(self.ids):
+            stop_button.disabled = True
             self.query_one("#workspace-note", Static).update(
                 "No tasks yet. Claude's background work will appear here.")
             return
         task = self.tasks[self.ids[index]]
+        process = self.app.state.process
+        stop_button.disabled = (self.ids[index] in self.stopping_ids or
+                                task.get("status") in FINISHED_TASK_STATES or
+                                process is None or process.poll() is not None)
         description = short_task_description(task)
         self.query_one("#workspace-note", Static).update(
             f"{task.get('status', 'running')}  ·  {task_duration(task)}\n"
@@ -524,6 +538,14 @@ class WorkspaceSidebar(Vertical):
                     self.app.action_files()
             case "workspace-hide":
                 self.hide()
+            case "workspace-stop-task":
+                index = self.query_one("#workspace-task-list", OptionList).highlighted
+                if index is not None and 0 <= index < len(self.ids):
+                    task_id = self.ids[index]
+                    if self.tasks[task_id].get("status") not in FINISHED_TASK_STATES:
+                        self.app.stop_background_task(task_id)
+                        self.stopping_ids.add(task_id)
+                        event.button.disabled = True
             case "workspace-expand":
                 if self.mode == "tasks":
                     self.app.push_screen(TaskPanel(self.tasks))

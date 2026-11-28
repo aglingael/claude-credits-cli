@@ -916,7 +916,7 @@ class ClaudeChatApp(App):
             return
         sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
         if sidebar.mode == "tasks" and sidebar.has_class("visible"):
-            sidebar.update_task_note()
+            sidebar.refresh_tasks()
         if isinstance(self.screen, TaskPanel):
             self.screen.refresh_tasks()
 
