@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import mimetypes
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from typing import Iterable
+import uuid
+
+from platformdirs import user_data_path
 
 from pygments.lexers import get_lexer_for_filename
 from pygments.util import ClassNotFound
@@ -22,15 +27,68 @@ from textual.widgets import Button, DirectoryTree, Label, Markdown, OptionList, 
 from textual.widgets.option_list import Option
 
 
+FINISHED_TASK_STATES = frozenset({"completed", "success", "failed", "stopped", "killed", "interrupted"})
+TASK_CACHE = user_data_path("claude-credits-cli") / "tasks"
+
+
+def task_duration(task: dict, now: float | None = None) -> str:
+    start = task.get("started_at")
+    if not isinstance(start, (int, float)):
+        return "duration unknown"
+    end = task.get("finished_at") or now or time.time()
+    seconds = max(0, int(end - start))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60:02d}s"
+    return f"{seconds // 3600}h {(seconds % 3600) // 60:02d}m"
+
+
+def short_task_description(task: dict) -> str:
+    value = " ".join(str(task.get("description") or task.get("summary") or task.get("task_id")).split())
+    if value.startswith("cd "):
+        for separator in (" && ", " ; ", "; "):
+            if separator in value:
+                command = value.split(separator, 1)[1]
+                if command:
+                    return command
+        first = value[3:].split(" ", 1)[0]
+        return "cd …/" + Path(first).name if "/" in first else value
+    return value
+
+
+def task_cache_path(session_id: str) -> Path:
+    return TASK_CACHE / (hashlib.sha256(session_id.encode("utf-8")).hexdigest() + ".json")
+
+
+def save_task_cache(session_id: str | None, tasks: dict[str, dict]) -> None:
+    if not session_id:
+        return
+    try:
+        uuid.UUID(session_id)
+    except ValueError:
+        return
+    target = task_cache_path(session_id)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + f".{os.getpid()}.tmp")
+    try:
+        temporary.write_text(json.dumps({"session_id": session_id, "tasks": tasks}, ensure_ascii=False),
+                             encoding="utf-8")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def task_label(task: dict) -> Text:
     kind = "Agent" if task.get("task_type") == "subagent" else "Task"
-    description = " ".join(str(task.get("description") or task.get("summary") or task.get("task_id")).split())
+    description = short_task_description(task)
     status = str(task.get("status", "running"))
     color = ("#79c99a" if status in {"completed", "success"} else
              "#e0b875" if status in {"running", "in_progress", "pending"} else "#e58a6b")
     label = Text()
     label.append(f"{kind:<6}", style="#d9a28c" if kind == "Agent" else "#b7aaa1")
     label.append(f" {status:<11}", style=color)
+    label.append(f" {task_duration(task):>8}  ", style="#a99e96")
     label.append(description[:75])
     return label
 
@@ -40,11 +98,13 @@ def compact_task_label(task: dict) -> Text:
     status = str(task.get("status", "running"))
     color = ("#79c99a" if status in {"completed", "success"} else
              "#e0b875" if status in {"running", "in_progress", "pending"} else "#e58a6b")
-    description = " ".join(str(task.get("description") or task.get("summary") or task.get("task_id")).split())
+    description = short_task_description(task)
     label = Text()
     label.append("● ", style=color)
-    label.append(f"{kind}  ", style="#d9a28c" if kind == "Agent" else "#b7aaa1")
-    label.append(description[:22])
+    elapsed = task_duration(task)
+    label.append(f"{elapsed:>5}  " if elapsed != "duration unknown" else "  —    ", style="#a99e96")
+    label.append(f"{kind} ", style="#d9a28c" if kind == "Agent" else "#b7aaa1")
+    label.append(description[:13] + ("…" if len(description) > 13 else ""))
     return label
 
 
@@ -73,6 +133,17 @@ def load_saved_tasks(session_path: Path | None) -> dict[str, dict]:
                 task.update(item.get("patch") or {})
     except OSError:
         pass
+    try:
+        uuid.UUID(session_path.stem)
+        saved = json.loads(task_cache_path(session_path.stem).read_text(encoding="utf-8"))
+        if saved.get("session_id") == session_path.stem and isinstance(saved.get("tasks"), dict):
+            tasks.update({key: value for key, value in saved["tasks"].items() if isinstance(value, dict)})
+    except (OSError, ValueError, TypeError):
+        pass
+    for task in tasks.values():
+        if task.get("status", "running") not in FINISHED_TASK_STATES:
+            task["status"] = "interrupted"
+            task.setdefault("finished_at", task.get("updated_at", task.get("started_at")))
     return tasks
 
 
@@ -116,7 +187,7 @@ class TaskPanel(ModalScreen[None]):
         options = self.query_one("#task-list", OptionList)
         selected = self.selected_id
         self.ids = sorted(self.tasks, key=lambda key: (
-            self.tasks[key].get("status") in {"completed", "failed", "stopped", "killed"}, key))
+            self.tasks[key].get("status") in FINISHED_TASK_STATES, key))
         options.clear_options()
         for task_id in self.ids:
             options.add_option(Option(task_label(self.tasks[task_id]), id=task_id))
@@ -141,7 +212,7 @@ class TaskPanel(ModalScreen[None]):
             return
         task = self.tasks[task_id]
         usage = task.get("usage") or {}
-        lines = [f"ID: {task_id}  ·  {task.get('status', 'running')}  ·  {task.get('task_type') or 'task'}",
+        lines = [f"ID: {task_id}  ·  {task.get('status', 'running')}  ·  {task_duration(task)}",
                  str(task.get("description") or task.get("summary") or ""),
                  f"Last tool: {task.get('last_tool_name') or '—'}  ·  tool calls: {usage.get('tool_uses', '—')}",
                  f"Output: {task.get('output_file') or '—'}"]
@@ -154,7 +225,7 @@ class TaskPanel(ModalScreen[None]):
         if event.button.id == "close-task":
             self.dismiss(None)
         elif event.button.id == "stop-task" and self.selected_id:
-            if self.tasks[self.selected_id].get("status") not in {"completed", "failed", "stopped", "killed"}:
+            if self.tasks[self.selected_id].get("status") not in FINISHED_TASK_STATES:
                 self.app.stop_background_task(self.selected_id)
         elif event.button.id == "open-task-output" and self.selected_id:
             output = self.tasks[self.selected_id].get("output_file")
@@ -300,12 +371,12 @@ class WorkspaceSidebar(Vertical):
     #workspace-heading { height: 1; color: #f4eee8; text-style: bold; }
     #workspace-tabs { height: 3; }
     #workspace-tabs Button { width: 1fr; min-width: 0; margin-right: 1; }
-    #workspace-task-list { height: 6; max-height: 50%; }
+    #workspace-task-list { height: 6; max-height: 50%; text-wrap: nowrap; }
     #workspace-file-tree { height: 1fr; }
     #workspace-task-list > .option-list--option-highlighted {
         background: #704b3e; color: #fff4eb;
     }
-    #workspace-note { height: 5; color: #a99e96; }
+    #workspace-note { height: 5; color: #a99e96; text-wrap: nowrap; overflow: hidden; }
     #workspace-linked { display: none; height: 2; color: #d9a28c; overflow: hidden; }
     #workspace-link-actions { display: none; height: 3; }
     #workspace-link-actions Button { width: 1fr; min-width: 0; margin-right: 1; }
@@ -408,13 +479,14 @@ class WorkspaceSidebar(Vertical):
 
     def refresh_tasks(self) -> None:
         options = self.query_one("#workspace-task-list", OptionList)
+        selected = self.ids[options.highlighted] if options.highlighted is not None and 0 <= options.highlighted < len(self.ids) else None
         self.ids = sorted(self.tasks, key=lambda key: (
-            self.tasks[key].get("status") in {"completed", "failed", "stopped", "killed"}, key))
+            self.tasks[key].get("status") in FINISHED_TASK_STATES, key))
         options.clear_options()
         for task_id in self.ids:
             options.add_option(Option(compact_task_label(self.tasks[task_id]), id=task_id))
         if self.ids:
-            options.highlighted = 0
+            options.highlighted = self.ids.index(selected) if selected in self.ids else 0
         options.styles.height = min(14, max(5, len(self.ids) + 3))
         if self.mode == "tasks":
             self.update_task_note()
@@ -426,10 +498,11 @@ class WorkspaceSidebar(Vertical):
                 "No tasks yet. Claude's background work will appear here.")
             return
         task = self.tasks[self.ids[index]]
-        description = str(task.get("description") or task.get("summary") or self.ids[index])
+        description = short_task_description(task)
         self.query_one("#workspace-note", Static).update(
-            f"{task.get('status', 'running')}  ·  {description[:38]}\n"
-            f"Last tool: {task.get('last_tool_name') or '—'}\nEnter for details")
+            f"{task.get('status', 'running')}  ·  {task_duration(task)}\n"
+            f"{description[:28]}\n"
+            f"Last: {task.get('last_tool_name') or '—'}\nEnter for details")
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         if event.option_list.id == "workspace-task-list":

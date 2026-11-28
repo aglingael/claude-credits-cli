@@ -35,7 +35,7 @@ SESSION_MODES = user_data_path("claude-credits-cli") / "session-modes"
 PERMISSION_MODES = frozenset(("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions"))
 COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
 COMMANDS = ("/help", "/multi", "/sessions", "/resume", "/new", "/clear",
-            "/model", "/effort", "/mode", "/cwd", "/status", "/cost",
+            "/model", "/effort", "/mode", "/awake", "/cwd", "/status", "/cost",
             "/copy", "/mcp", "/exit")
 
 
@@ -507,6 +507,7 @@ def read_prompt():
 class ChatState:
     cwd: Path
     ui_enabled: bool = False
+    keep_awake: bool = True
     session_id: str | None = None
     model: str | None = None
     effort: str | None = None
@@ -578,6 +579,8 @@ def worker_command(state):
     command = [sys.executable, "-m", "claude_api_chat.agent_worker", "--cwd", str(state.cwd)]
     if state.ui_enabled:
         command.append("--ui-enabled")
+    if not state.keep_awake:
+        command.append("--no-keep-awake")
     for flag, value in (
         ("--resume", state.session_id), ("--model", state.model),
         ("--effort", state.effort), ("--permission-mode", state.permission_mode),
@@ -661,6 +664,13 @@ def local_command(prompt, state):
             print(colored(f"Permissions: {value}", "2"))
         else:
             print("Modes: manual, acceptEdits, auto, dontAsk, plan, bypassPermissions")
+    elif command == "/awake":
+        if value in ("on", "off"):
+            state.keep_awake = value == "on"
+            if state.process is not None and state.process.poll() is None:
+                state.process.stdin.write(json.dumps({"type": "keep_awake", "enabled": state.keep_awake}) + "\n")
+                state.process.stdin.flush()
+        print(f"Keep awake during active work: {'on' if state.keep_awake else 'off'}")
     elif command == "/cwd":
         if value:
             directory = Path(value).expanduser().resolve()
@@ -718,6 +728,7 @@ def chat(args):
 
     state = ChatState(
         cwd=Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd(),
+        keep_awake=not getattr(args, "no_keep_awake", False),
         model=args.model, effort=args.effort, permission_mode=args.permission_mode or "manual",
         default_permission_mode=args.permission_mode or "manual",
         permission_mode_override=args.permission_mode is not None,
@@ -917,6 +928,8 @@ def main():
                    else ["--sessions", *rest])]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--classic", action="store_true", help="use the classic output in the current terminal")
+    parser.add_argument("--no-keep-awake", action="store_true",
+                        help="allow idle sleep while Claude is working")
     parser.add_argument("--resume", metavar="ID", help="resume a local Agent SDK session")
     parser.add_argument("--sessions", action="store_true", help="choose a local session at startup")
     parser.add_argument("--find", metavar="TEXT", help="search local session history")

@@ -19,12 +19,15 @@ from claude_api_chat import agent_worker
 from claude_api_chat import mcp_config
 from claude_api_chat import skills
 from claude_api_chat import interface_tools
+from claude_api_chat import power
 from claude_api_chat.browser_tools import Browser, server as browser_server
 from claude_api_chat.agent_worker import serialize
 from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ClaudeChatApp,
                                   SessionDetails, history, local_link_path, shell_command)
 from claude_api_chat.integration_views import McpPanel, SkillsPanel, TerminalPanel
-from claude_api_chat.workspace_views import FilePanel, TaskPanel, WorkspaceSidebar, load_saved_tasks
+from claude_api_chat.workspace_views import (FilePanel, TaskPanel, WorkspaceSidebar,
+                                              load_saved_tasks, save_task_cache, task_duration,
+                                              short_task_description)
 from claude_agent_sdk.types import (AssistantMessage, ResultMessage, TaskStartedMessage,
                                     TaskUpdatedMessage, TextBlock, ToolUseBlock)
 from claude_agent_sdk import SDKSessionInfo
@@ -39,6 +42,42 @@ def args(**overrides):
 
 
 class TranscriptTests(unittest.TestCase):
+    def test_task_cache_restores_terminal_state_and_marks_stale_work(self):
+        with tempfile.TemporaryDirectory() as root, \
+             patch("claude_api_chat.workspace_views.TASK_CACHE", Path(root)):
+            session_id = str(uuid.uuid4())
+            session_file = Path(root) / f"{session_id}.jsonl"
+            session_file.write_text("", encoding="utf-8")
+            save_task_cache(session_id, {
+                "done": {"status": "completed", "started_at": 10, "finished_at": 75},
+                "active": {"status": "running", "started_at": 20, "updated_at": 40},
+            })
+            tasks = load_saved_tasks(session_file)
+            self.assertEqual(tasks["done"]["status"], "completed")
+            self.assertEqual(task_duration(tasks["done"]), "1m 05s")
+            self.assertEqual(tasks["active"]["status"], "interrupted")
+            self.assertEqual(tasks["active"]["finished_at"], 40)
+
+    def test_task_command_shows_work_after_cd(self):
+        self.assertEqual(short_task_description({
+            "description": "cd /some/very/long/worktree && xcodebuild archive -scheme App"
+        }), "xcodebuild archive -scheme App")
+
+    def test_keep_awake_starts_and_releases_mac_inhibitor(self):
+        process = SimpleNamespace(poll=lambda: None)
+        process.terminate = unittest.mock.Mock()
+        process.wait = unittest.mock.Mock()
+        with patch.object(power.sys, "platform", "darwin"), \
+             patch.object(power.shutil, "which", return_value="/usr/bin/caffeinate"), \
+             patch.object(power.subprocess, "Popen", return_value=process) as popen:
+            guard = power.KeepAwake()
+            guard.set_working(True)
+            self.assertEqual(popen.call_args.args[0][:3], ["caffeinate", "-i", "-w"])
+            guard.set_working(True)
+            self.assertEqual(popen.call_count, 1)
+            guard.close()
+            process.terminate.assert_called_once()
+
     def test_permission_mode_is_saved_per_session_in_classic_mode(self):
         with tempfile.TemporaryDirectory() as root, patch.object(core, "SESSION_MODES", Path(root)):
             first, second = str(uuid.uuid4()), str(uuid.uuid4())
@@ -426,7 +465,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 app.state.process = process
                 app.receive_event(process, {"type": "task_started", "task_id": "agent-1",
                                             "description": "Review code", "task_type": "subagent"})
-                self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks 1")
+                self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks 1/1")
                 app.action_tasks()
                 await pilot.pause()
                 sidebar = app.query_one("#workspace-sidebar", WorkspaceSidebar)
@@ -440,7 +479,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.loads(process.stdin.getvalue())["task_id"], "agent-1")
                 app.receive_event(process, {"type": "task_updated", "task_id": "agent-1",
                                             "patch": {"status": "killed"}})
-                self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks 0")
+                self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks 0/1")
                 app.state.process = None
                 await pilot.press("escape")
                 app.action_files()
@@ -461,6 +500,28 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                     await pilot.click("#reveal-file")
                     open_file.assert_called_once_with(image.resolve(), reveal=True)
                 app.action_quit()
+
+    async def test_background_follow_up_creates_visible_reply(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(110, 34)) as pilot:
+            await pilot.pause()
+            process = SimpleNamespace(poll=lambda: None)
+            app.state.process = process
+            app.current_process_has_results = True
+            app.receive_event(process, {"type": "task_started", "task_id": "build-1",
+                                        "description": "Build app", "task_type": "shell"})
+            app.receive_event(process, {"type": "task_updated", "task_id": "build-1",
+                                        "patch": {"status": "completed"}})
+            self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks 0/1")
+            app.receive_event(process, {"type": "stream_event", "event": {
+                "delta": {"type": "text_delta", "text": "Build finished."}}})
+            self.assertTrue(app.busy)
+            app.receive_event(process, {"type": "result", "result": "Build finished.",
+                                        "is_error": False})
+            self.assertFalse(app.busy)
+            self.assertEqual(app.last_response, "Build finished.")
+            app.state.process = None
+
     async def test_wide_conversation_uses_readable_column(self):
         app = ClaudeChatApp(args())
         async with app.run_test(size=(160, 42)) as pilot:

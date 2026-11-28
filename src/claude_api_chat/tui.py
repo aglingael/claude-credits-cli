@@ -34,7 +34,8 @@ from claude_agent_sdk import (fork_session, get_session_info, list_sessions,
 
 from . import core
 from .auth import BILLING_URL
-from .workspace_views import FilePanel, TaskPanel, WorkspaceSidebar, load_saved_tasks
+from .workspace_views import (FINISHED_TASK_STATES, FilePanel, TaskPanel, WorkspaceSidebar,
+                              load_saved_tasks, save_task_cache)
 from .integration_views import McpPanel, SkillsPanel, TerminalPanel
 
 
@@ -248,6 +249,7 @@ class ActionHub(ModalScreen[str | None]):
         ("cost", "Usage · Cost and balance", "Show tracked spending and balance estimate"),
         ("model", "Settings · Model", "Set the model with /model"),
         ("mode", "Settings · Permissions", "Choose manual approval or allow-all mode"),
+        ("awake", "Settings · Keep awake", "Toggle idle-sleep prevention during active work"),
         ("cwd", "Settings · Working directory", "Change the project with /cwd"),
         ("copy", "Answer · Copy last", "Copy Claude's most recent answer"),
         ("billing", "Credits · Open Console", "Check actual credits in Claude Console"),
@@ -777,6 +779,7 @@ class ClaudeChatApp(App):
         self.state = core.ChatState(
             cwd=Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd(),
             ui_enabled=True,
+            keep_awake=not getattr(args, "no_keep_awake", False),
             model=args.model, effort=args.effort,
             permission_mode=args.permission_mode or "manual",
             default_permission_mode=args.permission_mode or "manual",
@@ -818,6 +821,7 @@ class ClaudeChatApp(App):
         "/resume": "Resume a session by ID", "/new": "Start a new conversation",
         "/clear": "Clear the conversation", "/model": "Choose a Claude model",
         "/effort": "Set thinking effort", "/mode": "Set permission mode",
+        "/awake": "Set idle-sleep prevention: on, off, or status",
         "/cwd": "Change working directory", "/cost": "Show spending in this tool",
         "/balance": "Set a starting balance estimate", "/copy": "Copy the last answer",
         "/exit": "Quit Claude Credits CLI", "/menu": "Open the actions window",
@@ -868,6 +872,7 @@ class ClaudeChatApp(App):
 
     def on_mount(self) -> None:
         self.update_status()
+        self.set_interval(1, self.refresh_task_timers)
         self.query_one("#composer", TextArea).focus()
         if self.preload_commands and not self.initial_session:
             self.start_process(self._generation)
@@ -902,9 +907,18 @@ class ClaudeChatApp(App):
         self.query_one("#status", Static).update(
             status)
         self.query_one("#mode-switch", Button).label = f"{self.state.permission_mode} ▾"
-        active = sum(task.get("status") not in {"completed", "failed", "stopped", "killed"}
+        active = sum(task.get("status") not in FINISHED_TASK_STATES
                      for task in self.background_tasks.values())
-        self.query_one("#tasks-switch", Button).label = f"Tasks {active}"
+        self.query_one("#tasks-switch", Button).label = f"Tasks {active}/{len(self.background_tasks)}"
+
+    def refresh_task_timers(self) -> None:
+        if not any(task.get("status") not in FINISHED_TASK_STATES for task in self.background_tasks.values()):
+            return
+        sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
+        if sidebar.mode == "tasks" and sidebar.has_class("visible"):
+            sidebar.update_task_note()
+        if isinstance(self.screen, TaskPanel):
+            self.screen.refresh_tasks()
 
     def on_resize(self, event: events.Resize) -> None:
         if self.is_mounted:
@@ -1049,6 +1063,8 @@ class ClaudeChatApp(App):
             self.command("/" + action)
         elif action == "mode":
             self.push_screen(ModePicker(self.state.permission_mode), self.set_permission_mode)
+        elif action == "awake":
+            self.command("/awake off" if self.state.keep_awake else "/awake on")
         elif action in ("model", "cwd"):
             composer = self.query_one("#composer", Composer)
             composer.load_text("/" + action + " ")
@@ -1580,13 +1596,22 @@ class ClaudeChatApp(App):
             task_id = event.get("task_id")
             if task_id:
                 task = self.background_tasks.setdefault(task_id, {"task_id": task_id})
+                now = time.time()
+                if kind == "task_started":
+                    task["started_at"] = now
+                    task.pop("finished_at", None)
+                    task["status"] = "running"
+                else:
+                    task.setdefault("started_at", now)
                 task.update({key: value for key, value in event.items()
                              if key not in {"type", "task_id", "patch"} and value is not None})
                 task.update(event.get("patch") or {})
-                if kind == "task_started":
-                    task.setdefault("status", "running")
-                elif kind == "task_notification":
+                task["updated_at"] = now
+                if kind == "task_notification":
                     task["status"] = event.get("status", "completed")
+                if task.get("status") in FINISHED_TASK_STATES:
+                    task.setdefault("finished_at", now)
+                save_task_cache(self.state.session_id, self.background_tasks)
                 self.update_status()
                 self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
                 if isinstance(self.screen, TaskPanel):
@@ -1634,12 +1659,16 @@ class ClaudeChatApp(App):
         elif kind == "stream_event":
             delta = event.get("event", {}).get("delta", {})
             if delta.get("type") == "text_delta":
+                if not self.busy:
+                    self.begin_autonomous_reply()
                 chunk = delta.get("text", "")
                 self.reply_text += chunk
                 self._streamed = True
                 self.current_reply.update(self.reply_text)
                 self.scroll_if_following()
         elif kind == "assistant":
+            if not self.busy:
+                self.begin_autonomous_reply()
             for block in event.get("message", {}).get("content", []):
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     name = block.get("name", "tool")
@@ -1664,7 +1693,11 @@ class ClaudeChatApp(App):
             if not self.busy:
                 if event.get("is_error"):
                     self.add_note(f"Claude initialization failed: {event.get('result', 'unknown error')}", "cost")
-                return
+                    return
+                if event.get("result") and self.current_process_has_results:
+                    self.begin_autonomous_reply()
+                else:
+                    return
             if not self._streamed or event.get("is_error"):
                 text = event.get("result", "")
                 if text:
@@ -1696,6 +1729,16 @@ class ClaudeChatApp(App):
             self.busy = False
             self.update_status()
             self.query_one("#composer", TextArea).focus()
+
+    def begin_autonomous_reply(self) -> None:
+        """Display a follow-up turn triggered by a completed background task."""
+        self.current_reply = self.add_message("assistant", "⠋ Continuing after background work…")
+        self.reply_text = ""
+        self._streamed = False
+        self._tools.clear()
+        self._started_at = time.monotonic()
+        self.busy = True
+        self.update_status()
 
     def show_agent_requested_view(self, event: dict) -> None:
         """Open a view without pausing the worker or waiting for the view to close."""
@@ -1766,8 +1809,11 @@ class ClaudeChatApp(App):
             self.finish_error("Could not respond to the permission request.")
 
     def process_ended(self, process: subprocess.Popen) -> None:
-        if process is self.state.process and self.busy:
-            self.finish_error("Claude stopped before completing the response.")
+        if process is self.state.process:
+            if self.busy:
+                self.finish_error("Claude stopped before completing the response.")
+            else:
+                self.close_process()
 
     def finish_error(self, message: str) -> None:
         self.busy = False
@@ -1779,6 +1825,20 @@ class ClaudeChatApp(App):
         self.state.process = None
         if process is None:
             return
+        now = time.time()
+        changed = False
+        for task in self.background_tasks.values():
+            if task.get("status") not in FINISHED_TASK_STATES:
+                task["status"] = "interrupted"
+                task["finished_at"] = now
+                changed = True
+        if changed:
+            save_task_cache(self.state.session_id, self.background_tasks)
+            sidebar = next(iter(self.query(WorkspaceSidebar)), None)
+            if sidebar is not None:
+                sidebar.refresh_tasks()
+            if next(iter(self.query("#status")), None) is not None:
+                self.update_status()
         try:
             if process.poll() is None:
                 if not force:
@@ -1895,6 +1955,22 @@ class ClaudeChatApp(App):
                           "API-key sessions cannot publish, and the Agent SDK has Artifacts off by default. "
                           "Use /files to preview local HTML and Markdown, or publish them through your own "
                           "hosting. Existing Claude.ai artifact links can be opened in a browser.")
+        elif command == "/awake":
+            if value not in ("", "status", "on", "off"):
+                self.add_note("Usage: /awake on · /awake off · /awake status")
+                return True
+            if value in ("on", "off"):
+                self.state.keep_awake = value == "on"
+                process = self.state.process
+                if process is not None and process.poll() is None:
+                    try:
+                        process.stdin.write(json.dumps({"type": "keep_awake",
+                                                        "enabled": self.state.keep_awake}) + "\n")
+                        process.stdin.flush()
+                    except (BrokenPipeError, OSError, AttributeError):
+                        pass
+            self.add_note(f"Keep awake during active work: {'on' if self.state.keep_awake else 'off'} "
+                          "· prevents idle sleep; a closed MacBook lid can still put it to sleep.")
         elif command == "/session":
             self.action_chosen("session-current")
         elif command == "/fork":

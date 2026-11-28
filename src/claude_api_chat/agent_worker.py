@@ -21,6 +21,7 @@ from claude_agent_sdk.types import (AssistantMessage, ResultMessage, StreamEvent
 
 from .browser_tools import BROWSER_TOOLS, Browser, server as browser_server
 from .interface_tools import server as interface_server
+from .power import KeepAwake
 
 
 def emit(event: dict) -> None:
@@ -79,6 +80,12 @@ def serialize(message) -> dict | None:
 
 async def run(args) -> None:
     browser = Browser()
+    keep_awake = KeepAwake(not getattr(args, "no_keep_awake", False))
+    active_tasks: set[str] = set()
+    turn_active = False
+
+    def update_power() -> None:
+        keep_awake.set_working(turn_active or bool(active_tasks))
     next_request_id = 0
     requests: asyncio.Queue[dict | None] = asyncio.Queue()
     permission_waiters: dict[int, asyncio.Future] = {}
@@ -153,6 +160,8 @@ async def run(args) -> None:
                     except Exception as error:
                         emit({"type": "task_error", "task_id": request.get("task_id"),
                               "error": str(error)})
+                elif request.get("type") == "keep_awake":
+                    keep_awake.set_enabled(bool(request.get("enabled")))
                 elif request.get("type") in {"mcp_status", "mcp_reconnect", "mcp_toggle"}:
                     try:
                         if request["type"] == "mcp_reconnect":
@@ -184,18 +193,30 @@ async def run(args) -> None:
                     waiter.set_result(None)
             await requests.put(None)
 
-        results: asyncio.Queue[None] = asyncio.Queue()
+        results: asyncio.Queue[int] = asyncio.Queue()
+        result_serial = 0
 
         async def receive_all() -> None:
+            nonlocal turn_active, result_serial
             async for message in client.receive_messages():
                 event = serialize(message)
                 if event is not None:
                     emit(event)
+                if isinstance(message, (TaskStartedMessage, TaskProgressMessage)):
+                    active_tasks.add(message.task_id)
+                elif isinstance(message, TaskNotificationMessage):
+                    active_tasks.discard(message.task_id)
+                elif isinstance(message, TaskUpdatedMessage) and event and event.get("status") in {
+                        "completed", "success", "failed", "stopped", "killed"}:
+                    active_tasks.discard(message.task_id)
                 if isinstance(message, ResultMessage):
-                    await results.put(None)
+                    turn_active = False
+                    result_serial += 1
+                    await results.put(result_serial)
+                update_power()
 
         input_task = asyncio.create_task(read_input())
-        stream_task = asyncio.create_task(receive_all()) if hasattr(client, "receive_messages") else None
+        stream_task = None
         try:
             while (request := await requests.get()) is not None:
                 try:
@@ -203,21 +224,47 @@ async def run(args) -> None:
                 except (KeyError, TypeError):
                     emit({"type": "result", "result": "Invalid message.", "is_error": True})
                     continue
+                turn_active = True
+                update_power()
+                expected_after = result_serial
                 await client.query(prompt)
+                if stream_task is None and hasattr(client, "receive_messages"):
+                    stream_task = asyncio.create_task(receive_all())
                 if stream_task is None:
                     async for message in client.receive_response():
                         event = serialize(message)
                         if event is not None:
                             emit(event)
+                        if isinstance(message, (TaskStartedMessage, TaskProgressMessage)):
+                            active_tasks.add(message.task_id)
+                        elif isinstance(message, TaskNotificationMessage):
+                            active_tasks.discard(message.task_id)
+                        elif isinstance(message, TaskUpdatedMessage) and event and event.get("status") in {
+                                "completed", "success", "failed", "stopped", "killed"}:
+                            active_tasks.discard(message.task_id)
+                        if isinstance(message, ResultMessage):
+                            turn_active = False
+                        update_power()
                 else:
-                    result_task = asyncio.create_task(results.get())
-                    done, _ = await asyncio.wait({result_task, stream_task},
-                                                 return_when=asyncio.FIRST_COMPLETED)
-                    if stream_task in done and result_task not in done:
-                        result_task.cancel()
-                        error = stream_task.exception()
-                        raise RuntimeError("Claude event stream ended before a result") from error
+                    while True:
+                        if result_serial > expected_after:
+                            break
+                        if stream_task.done():
+                            error = stream_task.exception()
+                            raise RuntimeError("Claude event stream ended before a result") from error
+                        result_task = asyncio.create_task(results.get())
+                        done, _ = await asyncio.wait({result_task, stream_task},
+                                                     return_when=asyncio.FIRST_COMPLETED)
+                        if stream_task in done and result_task not in done:
+                            result_task.cancel()
+                            if result_serial > expected_after:
+                                break
+                            error = stream_task.exception()
+                            raise RuntimeError("Claude event stream ended before a result") from error
+                        if result_task.result() > expected_after:
+                            break
         finally:
+            keep_awake.close()
             input_task.cancel()
             if stream_task:
                 stream_task.cancel()
@@ -235,6 +282,7 @@ def main() -> int:
     parser.add_argument("--permission-mode", default="manual")
     parser.add_argument("--max-budget-usd", type=float)
     parser.add_argument("--ui-enabled", action="store_true")
+    parser.add_argument("--no-keep-awake", action="store_true")
     args = parser.parse_args()
     try:
         asyncio.run(run(args))
