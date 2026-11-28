@@ -49,15 +49,19 @@ def list_skills(cwd: Path | None = None) -> list[tuple[str, str, str, Path]]:
     return result
 
 
-def install(source: str, *, scope: str = "user", subdir: str = "", name: str | None = None) -> Path:
+def install(source: str, *, scope: str = "user", subdir: str = "", name: str | None = None,
+            cwd: Path | None = None) -> Path:
     with ExitStack() as stack:
         parsed = urlparse(source.removeprefix("git+"))
         if parsed.scheme in ("https", "http", "ssh", "git"):
             if shutil.which("git") is None:
                 raise ValueError("Git is required to install a skill from a repository URL.")
             checkout = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "source"
-            result = subprocess.run(["git", "clone", "--depth", "1", "--", source.removeprefix("git+"),
-                                     str(checkout)], capture_output=True, text=True)
+            try:
+                result = subprocess.run(["git", "clone", "--depth", "1", "--", source.removeprefix("git+"),
+                                         str(checkout)], capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired as error:
+                raise ValueError("Git clone did not finish within 60 seconds.") from error
             if result.returncode:
                 raise ValueError(f"Cannot clone skill repository: {result.stderr.strip()[-500:]}")
             root = checkout
@@ -75,12 +79,22 @@ def install(source: str, *, scope: str = "user", subdir: str = "", name: str | N
         skill_name = name or declared_name
         if not SKILL_NAME.fullmatch(skill_name):
             raise ValueError("Skill name must contain only letters, digits, - or _ (up to 64 characters).")
-        target = directory(scope) / skill_name
+        target = directory(scope, cwd) / skill_name
         if target.exists():
             raise ValueError(f"Skill {skill_name} already exists at {target}.")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(skill, target, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
         return target
+
+
+def remove(name: str, scope: str = "user", cwd: Path | None = None) -> Path:
+    if not SKILL_NAME.fullmatch(name):
+        raise ValueError("Invalid skill name.")
+    path = directory(scope, cwd) / name
+    if not (path / "SKILL.md").is_file():
+        raise ValueError(f"No installed skill {name} in {scope} scope.")
+    shutil.rmtree(path)
+    return path
 
 
 def command(argv: list[str]) -> int:
@@ -107,12 +121,7 @@ def command(argv: list[str]) -> int:
             target = install(args.source, scope=args.scope, subdir=args.subdir, name=args.name)
             print(f"Installed {target.name} at {target}. Restart the active chat to load it.")
         else:
-            if not SKILL_NAME.fullmatch(args.name):
-                raise ValueError("Invalid skill name.")
-            path = directory(args.scope) / args.name
-            if not (path / "SKILL.md").is_file():
-                raise ValueError(f"No installed skill {args.name} in {args.scope} scope.")
-            shutil.rmtree(path)
+            remove(args.name, args.scope)
             print(f"Removed {args.name}. Restart the active chat to apply the change.")
         return 0
     except (OSError, ValueError) as error:

@@ -39,6 +39,8 @@ uvx --from git+https://github.com/aglingael/claude-credits-cli.git claude-credit
 
 `claude-credits auth login` lets you enter an existing key or open Claude Console to create one. Key entry is hidden. The key is stored in the system keyring when available (macOS Keychain, Windows Credential Locker, or Linux Secret Service). No plaintext configuration file is written. Use `claude-credits auth status` to check the key source and `claude-credits auth logout` to remove a stored key. If no compatible keyring is available, set `ANTHROPIC_API_KEY`; the first-run prompt can otherwise use a key for the current process only. First-run setup happens in the terminal before the full-screen interface opens.
 
+Inside the interactive app, `/auth status`, `/auth login`, and `/auth logout` provide the same key controls. The action menu includes key status and setup.
+
 ## Use
 
 ```bash
@@ -78,11 +80,13 @@ claude-credits mcp remove my-service
 
 `mcp add --help` also documents headers, environment variables, OAuth client IDs, and scopes. Avoid putting secrets directly in shell history; use the interactive OAuth login where the server supports it. Some providers require their own CLI sign-in or OAuth client setup. Examples: `claude-credits mcp preset railway` requires Railway CLI and `railway login`; `preset elevenlabs` uses ElevenLabs' hosted OAuth endpoint; `preset gmail` requires a Google Cloud OAuth client configured for AI agents. These are examples; **no connector list is hardcoded as the only supported set**. Services without an MCP server need an MCP adapter.
 
-In the interactive chat, `/mcp` shows each connector's status and tool count; `/mcp tools NAME` lists its tools and descriptions. `/mcp login NAME`, `/mcp reconnect NAME`, `/mcp enable NAME`, and `/mcp disable NAME` are also available. The action menu includes MCP status.
+In the interactive chat, `/mcp` opens a connector panel with status, tool counts, and buttons to add a URL or local command, start OAuth login, reconnect, enable or disable, logout, remove, refresh, and open the terminal. The panel supports arrow keys, Tab, and Enter. `/mcp tools NAME` lists tool descriptions. You can also type native commands in the chat, for example `/mcp add --transport http NAME URL`, `/mcp login NAME`, `/mcp remove NAME`, `/mcp reconnect NAME`, `/mcp enable NAME`, and `/mcp disable NAME`. OAuth login opens the provider's browser sign-in flow. Disabling a connection affects the active SDK process; removal changes its saved configuration.
+
+`/terminal` opens an integrated command runner in the current project. Paste an installation command from a service website and press **Run** to see its output there. Commands requiring a real terminal prompt can use **Run interactive**, which temporarily returns to the host terminal and then restores the interface. Use `/terminal COMMAND` to run a command directly. Shell code blocks in Claude's answers show **Copy** and **Run** buttons; **Run** opens the terminal with that command and executes it. Other code blocks show **Copy**.
 
 ## Skills
 
-Claude Code skills in `~/.claude/skills/` and the current project's `.claude/skills/` are available to the Agent SDK. Install a directory containing `SKILL.md`, or clone a Git repository and select a skill subdirectory. Restart the active chat after installing a skill. Use `/skills` or the action menu to see the available user and project skills.
+Claude Code skills in `~/.claude/skills/` and the current project's `.claude/skills/` are available to the Agent SDK. Install a directory containing `SKILL.md`, or clone a Git repository and select a skill subdirectory. Restart the active chat after installing a skill. Use `/skills` or the action menu to see the available user and project skills. The interactive `/skills install SOURCE [--scope project] [--subdir PATH]` and `/skills remove NAME` commands mirror the CLI commands.
 
 ```bash
 claude-credits skills --help

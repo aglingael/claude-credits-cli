@@ -9,6 +9,8 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -24,6 +26,7 @@ from textual.screen import ModalScreen
 from textual.theme import Theme
 from textual.widgets import Button, DataTable, Header, Input, Label, Link, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
+from textual.widgets._markdown import MarkdownFence
 from rich.text import Text
 
 from claude_agent_sdk import (fork_session, get_session_info, list_sessions,
@@ -32,6 +35,48 @@ from claude_agent_sdk import (fork_session, get_session_info, list_sessions,
 from . import core
 from .auth import BILLING_URL
 from .workspace_views import FilePanel, TaskPanel, WorkspaceSidebar, load_saved_tasks
+from .integration_views import McpPanel, TerminalPanel
+
+
+def shell_command(code: str) -> str:
+    """Remove common terminal prompt markers from pasted command snippets."""
+    return "\n".join(re.sub(r"^\s*(?:\$|❯)\s+", "", line)
+                     for line in code.strip().splitlines())
+
+
+class ActionFence(MarkdownFence):
+    """Code block with copy and optional shell run controls."""
+
+    DEFAULT_CSS = """
+    ActionFence { border: solid #4b403a; background: #1e1d1b; margin: 1 0; }
+    ActionFence .code-actions { height: 3; background: #302a26; }
+    ActionFence .code-language { width: 1fr; min-width: 0; }
+    ActionFence .code-actions Button { min-width: 9; margin-right: 1; }
+    ActionFence #code-content { padding: 1 2; }
+    """
+
+    def compose(self) -> ComposeResult:
+        language = (self.lexer or "text").strip().lower()
+        shell = language in {"text", "bash", "sh", "zsh", "shell", "console",
+                             "terminal", "powershell", "pwsh", "cmd"}
+        with Horizontal(classes="code-actions"):
+            yield Static(language.upper(), classes="code-language")
+            yield Button("Copy", id="code-copy")
+            if shell:
+                yield Button("Run", id="code-run")
+        yield Label(self._highlighted_code, id="code-content", expand=True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "code-copy":
+            self.app.copy_selected(self.code)
+            self.app.notify("Code copied")
+        elif event.button.id == "code-run":
+            self.app.open_terminal(shell_command(self.code), auto_run=True)
+        event.stop()
+
+
+class ChatMarkdown(Markdown):
+    BLOCKS = {**Markdown.BLOCKS, "fence": ActionFence, "code_block": ActionFence}
 
 
 def local_link_path(href: str, cwd: Path) -> Path | None:
@@ -192,6 +237,7 @@ class ActionHub(ModalScreen[str | None]):
         ("files", "Files · Project explorer", "Browse local files and preview source code"),
         ("mcp", "Connectors · MCP servers", "Show connection status and available tools"),
         ("skills", "Skills · Installed", "Browse available user and project skills"),
+        ("terminal", "Terminal · Run commands", "Run setup commands inside this project"),
         ("refresh-commands", "Commands · Refresh", "Reload commands for this project"),
         ("cost", "Usage · Cost and balance", "Show tracked spending and balance estimate"),
         ("model", "Settings · Model", "Set the model with /model"),
@@ -200,6 +246,8 @@ class ActionHub(ModalScreen[str | None]):
         ("copy", "Answer · Copy last", "Copy Claude's most recent answer"),
         ("billing", "Credits · Open Console", "Check actual credits in Claude Console"),
         ("auth-status", "Credits · API key status", "Show where the API key comes from"),
+        ("auth-login", "Credits · Set API key", "Save or replace the API key"),
+        ("auth-logout", "Credits · Remove saved key", "Remove an API key from the system keyring"),
         ("docs", "Help · Open documentation", "Read setup and usage guidance"),
         ("help", "Help · Shortcuts", "Show keyboard shortcuts and help"),
     )
@@ -747,6 +795,7 @@ class ClaudeChatApp(App):
         self.terminal_commands: set[str] = set()
         self.command_catalog_ready = False
         self.background_tasks: dict[str, dict] = {}
+        self.mcp_servers: list[dict] = []
 
     COMMAND_HELP = {
         "/help": "Open the actions window", "/sessions": "Browse sessions across projects and worktrees",
@@ -762,8 +811,10 @@ class ClaudeChatApp(App):
         "/agents": "Inspect background agents",
         "/files": "Explore local project files and generated outputs",
         "/artifacts": "Explain Claude.ai artifacts and local outputs",
-        "/mcp": "Inspect, reconnect, and authenticate MCP connectors",
-        "/skills": "List installed Claude Code skills",
+        "/mcp": "Add, inspect, authenticate, and manage MCP connectors",
+        "/skills": "Install, list, and remove Claude Code skills",
+        "/terminal": "Open the integrated command terminal",
+        "/auth": "Check, add, or remove the API key",
     }
     CLAUDE_HELP = {
         "/compact": "Summarize the conversation to free context",
@@ -858,7 +909,7 @@ class ClaudeChatApp(App):
         area = self.query_one("#conversation", VerticalScroll)
         classes = "user" if role == "user" else "assistant"
         area.mount(Static("You" if role == "user" else "Claude", classes=f"speaker {classes}-label"))
-        widget = Markdown(value or " ", classes=f"message {classes}-message", open_links=False)
+        widget = ChatMarkdown(value or " ", classes=f"message {classes}-message", open_links=False)
         area.mount(widget)
         self.scroll_if_following()
         return widget
@@ -958,9 +1009,11 @@ class ClaudeChatApp(App):
         elif action == "files":
             self.action_files()
         elif action == "mcp":
-            self.command("/mcp")
+            self.action_mcp()
         elif action == "skills":
             self.command("/skills")
+        elif action == "terminal":
+            self.open_terminal()
         elif action == "refresh-commands":
             self.close_process()
             self.reload_command_catalog()
@@ -979,6 +1032,8 @@ class ClaudeChatApp(App):
             from .auth import source
             _, key_source = source()
             self.add_note(f"API key source: {key_source or 'not configured'}")
+        elif action in {"auth-login", "auth-logout"}:
+            self.command("/auth " + action.removeprefix("auth-"))
         elif action == "docs":
             self.open_url("https://aglingael.github.io/claude-credits-cli/")
         elif action == "help":
@@ -1010,6 +1065,152 @@ class ClaudeChatApp(App):
             sidebar.set_root(self.state.cwd)
             sidebar.clear_link()
             sidebar.show_mode("files", toggle=False)
+
+    def open_terminal(self, command: str = "", auto_run: bool = False) -> None:
+        self.push_screen(TerminalPanel(self.state.cwd, command, auto_run))
+
+    def request_mcp_status(self, detail: str | None = None) -> None:
+        try:
+            if self.state.process is None or self.state.process.poll() is not None:
+                self.start_process(self._generation)
+            self.state.process.stdin.write(json.dumps({"type": "mcp_status", "tool_detail": detail}) + "\n")
+            self.state.process.stdin.flush()
+        except (OSError, AttributeError) as error:
+            self.add_note(f"Could not check MCP servers: {error}", "cost")
+
+    def action_mcp(self) -> None:
+        self.push_screen(McpPanel(self.mcp_servers), self.mcp_panel_action)
+        self.request_mcp_status()
+
+    def mcp_panel_action(self, choice: tuple[str, str | None] | None) -> None:
+        if choice is None:
+            self.query_one("#composer", Composer).focus()
+            return
+        action, name = choice
+        if self.busy and action not in {"refresh", "terminal"}:
+            self.notify("Wait for the current response before changing connectors.")
+            self.action_mcp()
+            return
+        if action == "terminal":
+            self.open_terminal()
+        elif action == "add-url":
+            self.push_screen(TextPrompt("Connector name"),
+                             lambda value: self.push_screen(TextPrompt("MCP server URL"),
+                                 lambda url: self.mcp_capture(["add", "--transport", "http", value, url])
+                                 if value and url else None) if value else None)
+        elif action == "add-command":
+            self.push_screen(TextPrompt("Connector name"),
+                             lambda value: self.push_screen(TextPrompt("Server command and arguments"),
+                                 lambda command: self.mcp_add_command(value, command)
+                                 if value and command else None) if value else None)
+        elif action == "refresh":
+            self.action_mcp()
+        elif name and action == "login":
+            self.command(f"/mcp login {name}")
+            self.action_mcp()
+        elif name and action in {"reconnect", "toggle"}:
+            item = next((entry for entry in self.mcp_servers if entry.get("name") == name), {})
+            command = ("reconnect" if action == "reconnect" else
+                       "enable" if item.get("status") == "disabled" else "disable")
+            self.command(f"/mcp {command} {name}")
+            self.action_mcp()
+        elif name and action in {"logout", "remove"}:
+            self.mcp_capture([action, name])
+
+    def mcp_capture(self, arguments: list[str]) -> None:
+        if self.busy and arguments[0] not in {"list", "get", "help"}:
+            self.notify("Wait for the current response before changing connectors.")
+            return
+        from .mcp_config import capture, command as mcp_command
+        try:
+            if "--client-secret" in arguments:
+                with self.suspend():
+                    status = mcp_command(arguments)
+                output = "MCP command completed." if status == 0 else "MCP command failed."
+            else:
+                status, output = capture(arguments, self.state.cwd)
+            self.add_note(output or f"MCP command exited with status {status}.",
+                          "tool" if status == 0 else "cost")
+            if status == 0 and arguments[0] not in {"list", "get"}:
+                self.close_process()
+        except (OSError, ValueError) as error:
+            self.add_note(f"MCP: {error}", "cost")
+        self.action_mcp()
+
+    def mcp_add_command(self, name: str, command: str) -> None:
+        try:
+            arguments = shlex.split(command)
+            if not arguments:
+                raise ValueError("A server command is required.")
+            self.mcp_capture(["add", name, "--", *arguments])
+        except ValueError as error:
+            self.add_note(f"MCP command: {error}", "cost")
+
+    def skills_command(self, value: str) -> None:
+        from .skills import install, list_skills, remove
+        try:
+            parts = shlex.split(value)
+            if not parts or parts[0] == "list":
+                found = list_skills(self.state.cwd)
+                lines = ["## Installed skills"]
+                lines.extend(f"- **{name}** ({scope}) — {description}"
+                             for name, scope, description, _ in found)
+                if not found:
+                    lines.append("No skills installed yet.")
+                lines.append("`/skills install SOURCE [--scope project] [--subdir PATH]` · "
+                             "`/skills remove NAME [--scope project]`.")
+                self.add_message("assistant", "\n\n".join(lines))
+                return
+            if parts[0] in {"help", "--help"}:
+                self.add_note("Skills: /skills list · /skills install SOURCE [--scope project] "
+                              "[--subdir PATH] [--name NAME] · /skills remove NAME "
+                              "[--scope project].")
+                return
+            if parts[0] == "install":
+                if self.busy:
+                    self.notify("Wait for the current response before installing a skill.")
+                    return
+                if len(parts) == 1:
+                    self.push_screen(TextPrompt("Skill directory or Git repository URL"),
+                                     lambda source: self.skills_install(source) if source else None)
+                    return
+                source, rest = parts[1], parts[2:]
+                options = {"scope": "user", "subdir": "", "name": None}
+                while rest:
+                    flag = rest.pop(0)
+                    if flag not in {"--scope", "--subdir", "--name"} or not rest:
+                        raise ValueError("Use --scope user|project, --subdir PATH, or --name NAME.")
+                    options[flag[2:]] = rest.pop(0)
+                if options["scope"] not in {"user", "project"}:
+                    raise ValueError("Skill scope must be user or project.")
+                path = install(source, cwd=self.state.cwd, **options)
+                self.close_process()
+                self.add_note(f"Installed skill {path.name}. It loads with the next Claude connection.")
+                return
+            if parts[0] == "remove":
+                if self.busy:
+                    self.notify("Wait for the current response before removing a skill.")
+                    return
+                if len(parts) == 1:
+                    self.push_screen(TextPrompt("Installed skill name to remove"),
+                                     lambda name: self.skills_command("remove " + shlex.quote(name))
+                                     if name else None)
+                    return
+                if len(parts) not in (2, 4) or (len(parts) == 4 and parts[2] != "--scope"):
+                    raise ValueError("Usage: /skills remove NAME [--scope user|project].")
+                scope = parts[3] if len(parts) == 4 else "user"
+                if scope not in {"user", "project"}:
+                    raise ValueError("Skill scope must be user or project.")
+                remove(parts[1], scope, self.state.cwd)
+                self.close_process()
+                self.add_note(f"Removed skill {parts[1]}. Restarting Claude on the next message.")
+                return
+            raise ValueError("Usage: /skills [list|install SOURCE|remove NAME].")
+        except (OSError, ValueError) as error:
+            self.add_note(f"Skills: {error}", "cost")
+
+    def skills_install(self, source: str) -> None:
+        self.skills_command("install " + shlex.quote(source))
 
     def open_project_file(self, path: Path) -> None:
         root = self.state.cwd if path.resolve().is_relative_to(self.state.cwd.resolve()) else path.parent
@@ -1342,6 +1543,11 @@ class ClaudeChatApp(App):
             self.add_note(f"MCP: {event.get('error', 'unknown error')}", "cost")
         elif kind == "mcp_status":
             servers = event.get("servers", [])
+            self.mcp_servers = servers
+            if isinstance(self.screen, McpPanel):
+                self.screen.set_servers(servers)
+                if not event.get("tool_detail"):
+                    return
             detail = event.get("tool_detail")
             lines = ["## MCP connectors"]
             if not servers:
@@ -1528,12 +1734,34 @@ class ClaudeChatApp(App):
             self.action_tasks()
         elif command == "/files":
             self.action_files()
+        elif command == "/terminal":
+            self.open_terminal(value, auto_run=bool(value))
+        elif command == "/auth":
+            from . import auth
+            if value in ("", "status"):
+                _, key_source = auth.source()
+                self.add_note(f"API key source: {key_source or 'not configured'}")
+            elif value in ("login", "logout"):
+                if self.busy:
+                    self.notify("Wait for the current response before changing the API key.")
+                    return True
+                with self.suspend():
+                    result = auth.command([value])
+                self.add_note(f"API key {value} exited with status {result}.")
+                self.close_process()
+            else:
+                self.add_note("Auth: /auth status · /auth login · /auth logout")
+            return True
         elif command == "/mcp":
-            parts = value.split()
-            if parts and parts[0] == "login" and len(parts) == 2:
+            try:
+                parts = shlex.split(value)
+            except ValueError as error:
+                self.add_note(f"MCP arguments: {error}", "cost")
+                return True
+            if parts and parts[0] == "login" and len(parts) >= 2:
                 from .mcp_config import command as mcp_command
                 with self.suspend():
-                    result = mcp_command(["login", parts[1]])
+                    result = mcp_command(parts)
                 self.add_note("MCP authentication completed. Restart this chat's connection to load it."
                               if result == 0 else f"MCP login exited with status {result}.")
                 self.close_process()
@@ -1545,29 +1773,27 @@ class ClaudeChatApp(App):
                                  "enabled": parts[0] == "enable"})
                 self.state.process.stdin.write(json.dumps(request) + "\n")
                 self.state.process.stdin.flush()
-            elif not parts or parts[0] == "tools" and len(parts) == 2:
-                if self.state.process is None or self.state.process.poll() is not None:
-                    self.start_process(self._generation)
-                self.state.process.stdin.write(json.dumps({"type": "mcp_status",
-                                                           "tool_detail": parts[1] if parts else None}) + "\n")
-                self.state.process.stdin.flush()
+            elif not parts or parts[0] == "list":
+                self.action_mcp()
+            elif parts[0] == "tools" and len(parts) == 2:
+                self.request_mcp_status(parts[1])
+            elif parts[0] in {"add", "add-json", "preset", "remove", "logout", "get",
+                              "help", "reset-project-choices"}:
+                self.mcp_capture(parts)
+            elif parts[0] == "add-from-claude-desktop":
+                from .mcp_config import command as mcp_command
+                with self.suspend():
+                    result = mcp_command(parts)
+                self.add_note(f"MCP import exited with status {result}.")
+                self.close_process()
+                self.action_mcp()
             else:
-                self.add_note("MCP: /mcp, /mcp login NAME, /mcp reconnect NAME, "
-                              "/mcp enable NAME, /mcp disable NAME, /mcp tools NAME. "
-                              "Add any MCP server with `claude-credits mcp add --help` in your terminal.")
+                self.add_note("MCP: /mcp, /mcp add, /mcp add-json, /mcp remove, "
+                              "/mcp login, /mcp logout, /mcp reconnect, "
+                              "/mcp enable, /mcp disable, /mcp tools NAME.")
             return True
         elif command == "/skills":
-            from .skills import list_skills
-            found = list_skills(self.state.cwd)
-            lines = ["## Installed skills"]
-            lines.extend(f"- **{name}** ({scope}) — {description}"
-                         for name, scope, description, _ in found)
-            if not found:
-                lines.append("No skills installed yet.")
-            lines.append("Install from a directory or Git repository with "
-                         "`claude-credits skills install SOURCE`. Use `--scope project` "
-                         "for this project. Restart the chat to load new skills.")
-            self.add_message("assistant", "\n\n".join(lines))
+            self.skills_command(value)
             return True
         elif command == "/artifacts":
             self.add_note("Claude.ai artifacts are hosted remotely and cannot be listed with a regular API key. "

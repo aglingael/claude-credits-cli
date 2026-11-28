@@ -2,6 +2,7 @@ import json
 import asyncio
 from pathlib import Path
 import io
+import shlex
 import sys
 import tempfile
 import threading
@@ -19,8 +20,9 @@ from claude_api_chat import mcp_config
 from claude_api_chat import skills
 from claude_api_chat.browser_tools import Browser, server as browser_server
 from claude_api_chat.agent_worker import serialize
-from claude_api_chat.tui import (ActionHub, ApprovalScreen, ClaudeChatApp,
-                                  SessionDetails, history, local_link_path)
+from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ClaudeChatApp,
+                                  SessionDetails, history, local_link_path, shell_command)
+from claude_api_chat.integration_views import McpPanel, TerminalPanel
 from claude_api_chat.workspace_views import FilePanel, TaskPanel, WorkspaceSidebar, load_saved_tasks
 from claude_agent_sdk.types import (AssistantMessage, ResultMessage, TaskStartedMessage,
                                     TaskUpdatedMessage, TextBlock, ToolUseBlock)
@@ -51,6 +53,9 @@ class TranscriptTests(unittest.TestCase):
         config = browser_server(browser)
         self.assertEqual(config["name"], "browser")
         self.assertIsNone(browser.context)
+
+    def test_shell_code_removes_terminal_prompts(self):
+        self.assertEqual(shell_command("$ npm install\n❯ npm test"), "npm install\nnpm test")
 
     def test_local_skill_install_and_discovery(self):
         with tempfile.TemporaryDirectory() as root:
@@ -179,6 +184,78 @@ class TranscriptTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_code_block_copy_and_run_actions(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(110, 35)) as pilot:
+            app.add_message("assistant", "```bash\necho hello\n```")
+            await pilot.pause()
+            fence = app.query_one(ActionFence)
+            self.assertEqual(fence.code.strip(), "echo hello")
+            with patch.object(app, "open_terminal") as open_terminal:
+                await pilot.click("#code-run")
+                open_terminal.assert_called_once_with("echo hello", auto_run=True)
+            app.action_quit()
+
+    async def test_mcp_panel_lists_servers_and_actions(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(110, 35)) as pilot:
+            with patch.object(app, "request_mcp_status"):
+                app.action_mcp()
+                await pilot.pause()
+                self.assertIsInstance(app.screen, McpPanel)
+                app.screen.set_servers([{"name": "demo", "status": "connected", "scope": "user",
+                                        "tools": [{"name": "search"}]}])
+                await pilot.pause()
+                self.assertEqual(app.screen.selected, "demo")
+                self.assertIn("search", str(app.screen.query_one("#mcp-detail").render()))
+            app.action_quit()
+
+    async def test_mcp_panel_add_url_flow(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(110, 35)) as pilot:
+            with patch.object(app, "request_mcp_status"), patch.object(app, "mcp_capture") as add:
+                app.action_mcp()
+                await pilot.pause()
+                await pilot.click("#add-url")
+                await pilot.pause()
+                app.screen.query_one("#text-prompt-input").value = "my-service"
+                await pilot.press("enter")
+                await pilot.pause()
+                app.screen.query_one("#text-prompt-input").value = "https://example.com/mcp"
+                await pilot.press("enter")
+                await pilot.pause()
+                add.assert_called_once_with(["add", "--transport", "http", "my-service",
+                                             "https://example.com/mcp"])
+            app.action_quit()
+
+    async def test_integrated_terminal_runs_command(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(100, 35)) as pilot:
+            app.open_terminal("echo terminal-ok", auto_run=True)
+            await pilot.pause()
+            self.assertIsInstance(app.screen, TerminalPanel)
+            for _ in range(20):
+                if app.screen.process and app.screen.process.poll() is not None:
+                    break
+                await asyncio.sleep(0.05)
+            await pilot.pause()
+            self.assertEqual(app.screen.process.returncode, 0)
+            self.assertTrue(app.screen.query_one("#terminal-log").lines)
+            app.action_quit()
+
+    async def test_interactive_skill_install_and_remove(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "skill-source"
+            source.mkdir()
+            (source / "SKILL.md").write_text("---\nname: demo-skill\ndescription: Demo\n---\nDo it.\n")
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(90, 28)):
+                app.command(f"/skills install {shlex.quote(str(source))} --scope project")
+                self.assertTrue((Path(root) / ".claude" / "skills" / "demo-skill" / "SKILL.md").exists())
+                app.command("/skills remove demo-skill --scope project")
+                self.assertFalse((Path(root) / ".claude" / "skills" / "demo-skill").exists())
+                app.action_quit()
+
     async def test_chat_file_link_reveals_it_in_sidebar(self):
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root) / "src"

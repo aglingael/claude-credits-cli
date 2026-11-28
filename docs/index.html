@@ -42,7 +42,7 @@ claude-credits</code></pre>
       </section>
       <section id="auth">
         <div class="kicker">03 · Configure</div><h2>API key</h2>
-        <p><code>claude-credits auth login</code> lets you enter an existing key or open Claude Console to create one. Input is hidden, and the key is saved to the system keyring when available.</p>
+        <p><code>claude-credits auth login</code> lets you enter an existing key or open Claude Console to create one. Input is hidden, and the key is saved to the system keyring when available. Inside the interactive app, use <code>/auth status</code>, <code>/auth login</code>, or <code>/auth logout</code> for the same controls.</p>
         <div class="commands"><div><code>claude-credits auth login</code><span>Configure a key.</span></div><div><code>claude-credits auth status</code><span>Show the key source without revealing its value.</span></div><div><code>claude-credits auth logout</code><span>Remove a stored key.</span></div><div><code>claude-credits auth --help</code><span>Show authentication help.</span></div></div>
         <p>The <code>ANTHROPIC_API_KEY</code> environment variable is detected automatically and takes priority over the keyring. Use it if your system has no compatible keyring. First-run setup happens in the terminal before the full-screen interface opens.</p>
       </section>
@@ -72,7 +72,8 @@ claude-credits mcp list
 claude-credits mcp login my-service
 claude-credits mcp logout my-service</code></pre>
         <p>The <code>add --help</code> command covers headers, environment variables, OAuth client IDs, and scopes. Examples: <code>mcp preset railway</code> uses Railway CLI after <code>railway login</code>; <code>mcp preset elevenlabs</code> adds ElevenLabs' hosted OAuth server; <code>mcp preset gmail</code> adds Google's Gmail MCP endpoint, which requires a Google Cloud OAuth client configured for AI agents. Services without an MCP server need an adapter.</p>
-        <p>In the app, <code>/mcp</code> shows connection status and tool counts. Use <code>/mcp tools NAME</code> to browse tool descriptions, <code>/mcp login NAME</code> to authenticate, or <code>/mcp reconnect NAME</code>, <code>/mcp enable NAME</code>, and <code>/mcp disable NAME</code> to manage the live connection. The action menu also includes MCP status.</p>
+        <p>In the app, <code>/mcp</code> opens a connector panel with status, tool counts, and actions to add a URL or command, start OAuth login in the browser, reconnect, enable or disable, logout, and remove a server. Use arrow keys, Tab, and Enter throughout. <code>/mcp tools NAME</code> shows tool descriptions. The same operations are available as chat commands, including <code>/mcp add --transport http NAME URL</code> and <code>/mcp login NAME</code>. Disabling affects the active SDK process; removal changes saved configuration.</p>
+        <p><code>/terminal</code> opens a command runner in the current project. Paste a service's setup command and press <strong>Run</strong> to see output. <strong>Run interactive</strong> uses the host terminal for commands requiring a real terminal prompt, then restores the app. Shell code blocks in Claude's replies have <strong>Copy</strong> and <strong>Run</strong> buttons; other code blocks have <strong>Copy</strong>.</p>
       </section>
       <section id="skills">
         <div class="kicker">Customize</div><h2>Skills</h2>
@@ -82,7 +83,7 @@ claude-credits skills install https://github.com/owner/skills.git --subdir skill
 claude-credits skills install ./my-skill --scope project
 claude-credits skills list
 claude-credits skills remove my-skill</code></pre>
-        <p>Use <code>/skills</code> or the action menu to browse installed skills. Review a skill before installing it: skills may contain scripts and instructions that Claude can run under normal tool permissions.</p>
+        <p>Use <code>/skills</code> or the action menu to browse installed skills. You can also type <code>/skills install SOURCE [--scope project] [--subdir PATH]</code> or <code>/skills remove NAME</code> inside the app. Review a skill before installing it: skills may contain scripts and instructions that Claude can run under normal tool permissions.</p>
       </section>
       <section id="raccourcis">
         <div class="kicker">06 · Navigate</div><h2>Shortcuts</h2>
