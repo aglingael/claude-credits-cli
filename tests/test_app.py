@@ -652,6 +652,11 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sidebar.root_path, Path(root).resolve())  # The project stays the root.
                 self.assertEqual(sidebar.linked_file, path.resolve())
                 tree = sidebar.query_one("#workspace-file-tree")
+                for _ in range(40):  # The cursor moves once the opened folders are laid out.
+                    node = tree.cursor_node
+                    if node is not None and node.data and Path(node.data.path).resolve() == path.resolve():
+                        break
+                    await pilot.pause(0.05)
                 self.assertEqual(Path(tree.cursor_node.data.path).resolve(), path.resolve())
                 await pilot.click("#workspace-preview-link")
                 await pilot.pause()
