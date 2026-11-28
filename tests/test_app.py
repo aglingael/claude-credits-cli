@@ -24,6 +24,7 @@ from claude_api_chat import power
 from claude_api_chat.browser_tools import Browser, server as browser_server
 from claude_api_chat.agent_worker import serialize
 from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ClaudeChatApp,
+                                  Composer, ConversationScroll,
                                   SessionDetails, history, local_link_path, shell_command)
 from claude_api_chat.integration_views import McpPanel, SkillsPanel, TerminalPanel
 from claude_api_chat.workspace_views import (FilePanel, TaskPanel, WorkspaceSidebar,
@@ -552,6 +553,43 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(cells[2].region.width, 40)
             self.assertLess(table.region.height, 10)
             self.assertEqual(app.query_one("#composer-row").region.height, 5)
+            app.action_quit()
+
+    async def test_conversation_follows_bottom_until_reader_scrolls_up(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(80, 22)) as pilot:
+            area = app.query_one("#conversation", ConversationScroll)
+            for index in range(20):
+                app.add_message("assistant", f"Message {index}\n\n" + "A long line of text. " * 6)
+            await pilot.pause()
+            self.assertGreater(area.max_scroll_y, 0)
+            self.assertTrue(area.is_vertical_scroll_end)
+            area.scroll_page_up(animate=False)
+            await pilot.pause()
+            self.assertFalse(area.follow_tail)
+            position = area.scroll_y
+            app.add_message("assistant", "A new answer while reading older messages.")
+            await pilot.pause()
+            self.assertEqual(area.scroll_y, position)
+            area.scroll_end(animate=False)
+            await pilot.pause()
+            self.assertTrue(area.follow_tail)
+            reply = app.add_message("assistant", "Beginning of a streamed answer.")
+            await pilot.pause()
+            reply.update("Beginning of a streamed answer.\n\n" + "More output. " * 120)
+            app.scroll_if_following()
+            await pilot.pause()
+            self.assertTrue(area.is_vertical_scroll_end)
+            composer = app.query_one("#composer", Composer)
+            composer.insert("\n".join(f"Prompt line {index}" for index in range(20)))
+            await pilot.pause()
+            self.assertEqual(composer.scroll_y, composer.max_scroll_y)
+            area.scroll_page_up(animate=False)
+            await pilot.pause()
+            self.assertFalse(area.follow_tail)
+            app.command("/new")
+            await pilot.pause()
+            self.assertTrue(area.follow_tail)
             app.action_quit()
 
     async def test_session_picker_keeps_long_sessions_on_one_line(self):

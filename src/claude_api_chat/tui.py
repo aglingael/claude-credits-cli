@@ -157,6 +157,44 @@ class Composer(TextArea):
             self.app.copy_selected(self.selected_text)
 
 
+class ConversationScroll(VerticalScroll):
+    """Follow incoming messages until the reader scrolls away from the bottom."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.follow_tail = True
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        if new_value < old_value and new_value < self.max_scroll_y:
+            self.follow_tail = False
+        elif round(new_value) >= self.max_scroll_y:
+            self.follow_tail = True
+
+    def watch_virtual_size(self, old_size, new_size) -> None:
+        if new_size.height > old_size.height:
+            self.follow_end()
+
+    def follow_end(self) -> None:
+        if self.follow_tail:
+            self.call_after_refresh(self._scroll_if_following)
+
+    def _scroll_if_following(self) -> None:
+        if self.follow_tail:
+            self.scroll_end(animate=False, immediate=True, x_axis=False)
+
+    def reset_follow(self) -> None:
+        self.follow_tail = True
+        self.call_after_refresh(self._resume_at_end)
+
+    def _resume_at_end(self) -> None:
+        self.follow_tail = True
+        self._scroll_if_following()
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.follow_end()
+
+
 def history(session_id: str, limit: int = 500) -> list[tuple[str, str]]:
     path = core.session_file(session_id)
     if not path:
@@ -858,7 +896,7 @@ class ClaudeChatApp(App):
             yield Button("manual ▾", id="mode-switch")
             yield Link("Actual balance: Console ↗", url=BILLING_URL, id="billing-status")
         with Horizontal(id="main-body"):
-            yield VerticalScroll(id="conversation")
+            yield ConversationScroll(id="conversation")
             yield WorkspaceSidebar(self.state.cwd, self.background_tasks, id="workspace-sidebar")
         with Vertical(id="slash-wrap"):
             yield Static("SLASH COMMANDS  ·  type to filter", id="slash-heading")
@@ -969,9 +1007,7 @@ class ClaudeChatApp(App):
                 table.styles.grid_columns = " ".join("1fr" for _ in range(columns))
 
     def scroll_if_following(self) -> None:
-        area = self.query_one("#conversation", VerticalScroll)
-        if area.is_vertical_scroll_end or area.max_scroll_y == 0:
-            area.scroll_end(animate=False)
+        self.query_one("#conversation", ConversationScroll).follow_end()
 
     def action_older(self) -> None:
         if self.slash_visible:
@@ -1993,7 +2029,9 @@ class ClaudeChatApp(App):
             self.initial_session = None
             self.background_tasks.clear()
             self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
-            self.query_one("#conversation", VerticalScroll).remove_children()
+            area = self.query_one("#conversation", ConversationScroll)
+            area.remove_children()
+            area.reset_follow()
             self.add_note("New conversation ready.")
             self.update_status()
         elif command in ("/model", "/effort", "/mode", "/cwd"):
@@ -2082,8 +2120,9 @@ class ClaudeChatApp(App):
             self.state.cwd = Path(info.cwd)
         sidebar.set_root(self.state.cwd)
         self.reload_command_catalog()
-        area = self.query_one("#conversation", VerticalScroll)
+        area = self.query_one("#conversation", ConversationScroll)
         area.remove_children()
+        area.reset_follow()
         previous = history(session_id)
         if previous:
             for role, content in previous:
