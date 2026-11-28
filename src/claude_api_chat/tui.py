@@ -42,7 +42,8 @@ from .auth import BILLING_URL
 from .workspace_views import (FINISHED_TASK_STATES, FilePanel, TaskPanel, WorkspaceSidebar,
                               load_saved_tasks, save_task_cache, task_kind)
 from .integration_views import McpPanel, SkillsPanel, TerminalPanel
-from .transcript import ToolLine, history_items, todo_lines, tool_details, tool_label, tool_name
+from .transcript import (ToolLine, history_items, rewind_points, todo_lines, tool_details, tool_label,
+                         tool_name)
 
 
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -255,6 +256,8 @@ class Composer(TextArea):
         Binding("ctrl+shift+a", "select_all", "Select entire prompt", show=False),
     ]
 
+    last_escape = 0.0
+
     class Submitted(Message):
         pass
 
@@ -303,6 +306,16 @@ class Composer(TextArea):
             event.stop()
         elif event.key == "escape" and self.app.busy:
             self.app.action_cancel()  # As in Claude Code: Esc interrupts.
+            event.prevent_default()
+            event.stop()
+        elif event.key == "escape":
+            # As in Claude Code: Esc twice opens the rewind picker.
+            now = time.monotonic()
+            if now - self.last_escape < 0.8:
+                self.last_escape = 0.0
+                self.app.action_rewind()
+            else:
+                self.last_escape = now
             event.prevent_default()
             event.stop()
         elif event.key in ("shift+enter", "ctrl+o", "alt+enter"):
@@ -1201,6 +1214,9 @@ class ClaudeChatApp(App):
         self.running_tools: dict[str, str] = {}
         self.context_usage: dict | None = None
         self._title_cache: tuple[str | None, float, str] = (None, 0.0, "")
+        # Output of !commands, sent to Claude with the next prompt.
+        self.shell_context: list[str] = []
+        self.pending_rewind: tuple[dict, str] | None = None
 
     COMMAND_HELP = {
         "/help": "Open the actions window", "/sessions": "Browse sessions across projects and worktrees",
@@ -1221,6 +1237,7 @@ class ClaudeChatApp(App):
         "/skills": "Install, list, and remove Claude Code skills",
         "/terminal": "Open the integrated command terminal",
         "/auth": "Check, add, or remove the API key",
+        "/rewind": "Go back to an earlier message (Esc Esc), optionally undoing file edits",
     }
     CLAUDE_HELP = {
         "/compact": "Summarize the conversation to free context",
@@ -2234,8 +2251,8 @@ class ClaudeChatApp(App):
         composer.clear()
         self.hide_slash()
         if prompt.startswith("!") and prompt[1:].strip():
-            # As in Claude Code: !command runs a shell command directly.
-            self.open_terminal(prompt[1:].strip(), auto_run=True)
+            # As in Claude Code: !command runs now; Claude sees it with the next prompt.
+            self.run_shell(prompt[1:].strip())
             return
         # Local commands (sessions, settings, panels…) work even while Claude answers.
         if isinstance(content, str) and "\n" not in prompt and prompt.startswith("/") \
@@ -2259,6 +2276,14 @@ class ClaudeChatApp(App):
 
     def submit_prompt(self, prompt: str, content: str | list, attached: str = "") -> None:
         self.clear_last_session_offer()
+        if self.shell_context:
+            context = "\n\n".join(self.shell_context)
+            content = (f"{context}\n\n{content}" if isinstance(content, str) else
+                       [{"type": "text", "text": context}, *content])
+            count = len(self.shell_context)
+            self.shell_context = []
+            attached = "\n".join(filter(None, (attached, f"↳ includes the output of {count} shell "
+                                                         f"command{'s' * (count != 1)}")))
         injected = self.busy
         self.add_message("user", prompt, "You · sent while Claude works" if injected else "You")
         if attached:
@@ -2283,6 +2308,116 @@ class ClaudeChatApp(App):
         except (BrokenPipeError, OSError, AttributeError):
             self.finish_error("Claude stopped before receiving the message.")
         self.update_status()
+
+    def run_shell(self, command: str) -> None:
+        """Run a !command in the project and show its output inline."""
+        line = ToolLine({"name": "Shell", "input": {"command": command}}, self.state.cwd)
+        self.query_one("#conversation", VerticalScroll).mount(line)
+        self.scroll_if_following()
+        cwd = self.state.cwd
+
+        def work() -> None:
+            try:
+                done = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True,
+                                      stdin=subprocess.DEVNULL, timeout=300, errors="replace")
+                stdout, stderr, code = done.stdout, done.stderr, done.returncode
+            except subprocess.TimeoutExpired as error:
+                stdout, stderr, code = str(error.stdout or ""), "Stopped after 5 minutes.", 124
+            except OSError as error:
+                stdout, stderr, code = "", str(error), 127
+            try:
+                self.call_from_thread(self.shell_finished, line, command, stdout, stderr, code)
+            except RuntimeError:
+                pass  # The interface closed meanwhile.
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def shell_finished(self, line: ToolLine, command: str, stdout: str, stderr: str, code: int) -> None:
+        output = (stdout + ("\n" if stdout and stderr else "") + stderr).rstrip()
+        line.finish({"content": output or f"exit code {code}", "is_error": code != 0,
+                     "line_count": len(output.splitlines())})
+        limit = 20_000
+        self.shell_context.append(
+            f"<bash-input>{command}</bash-input>\n<bash-stdout>{stdout[-limit:]}</bash-stdout>"
+            f"<bash-stderr>{stderr[-limit:]}</bash-stderr>")
+        self.update_status()
+
+    def action_rewind(self) -> None:
+        """Esc Esc or /rewind: go back to an earlier prompt, as in Claude Code."""
+        if self.busy:
+            self.notify("Claude is working. Press Esc to interrupt it before rewinding.")
+            return
+        points = rewind_points(self.state.session_id) if self.state.session_id else []
+        if not points:
+            self.notify("Nothing to rewind yet in this conversation.")
+            return
+        choices = []
+        for point in points:
+            stamp = point["timestamp"]
+            try:
+                stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().strftime("%d %b %H:%M")
+            except ValueError:
+                stamp = stamp[:16]
+            choices.append((point["uuid"], stamp, " ".join(point["text"].split())[:96]))
+        self.push_screen(ChoicePicker(
+            "Rewind", "Choose the message to go back to. Its text returns to the prompt for editing.",
+            choices, None), lambda uuid: self.rewind_mode(next(
+                (point for point in points if point["uuid"] == uuid), None)))
+
+    def rewind_mode(self, point: dict | None) -> None:
+        if point is None:
+            return
+        self.push_screen(ChoicePicker("Rewind", " ".join(point["text"].split())[:100], [
+            ("conversation", "Restore conversation", "Go back to before this message; files stay as they are"),
+            ("both", "Restore code and conversation", "Also undo Claude's file edits made since then"),
+            ("code", "Restore code only", "Undo Claude's file edits since then; keep the conversation"),
+        ], "conversation"), lambda mode: self.rewind(point, mode) if mode else None)
+
+    def rewind(self, point: dict, mode: str) -> None:
+        if mode in ("code", "both"):
+            if not process_alive(self.state.process):
+                self.start_process(self._generation)
+            if self.worker_request({"type": "rewind_files", "message_id": point["uuid"]}):
+                self.pending_rewind = (point, mode)
+                self.add_note("Restoring files…")
+            else:
+                self.add_note("Could not reach Claude to restore files.", "cost")
+            return
+        self.rewind_conversation(point)
+
+    def finish_file_rewind(self, ok: bool, error: str) -> None:
+        pending, self.pending_rewind = self.pending_rewind, None
+        if pending is None:
+            return
+        point, mode = pending
+        if not ok:
+            self.add_note(f"Files not restored: {error or 'no checkpoint for this message'}. "
+                          "Checkpoints exist only for edits made since version 0.1.43.", "cost")
+            return
+        self.add_note("✓ Files restored to their state before that message.")
+        if mode == "both":
+            self.rewind_conversation(point)
+
+    def rewind_conversation(self, point: dict) -> None:
+        """Branch the session just before the prompt; the original stays intact."""
+        source = self.state.session_id
+        if point.get("parent") and source:
+            info = get_session_info(source)
+            try:
+                result = fork_session(source, directory=(info.cwd if info else None) or None,
+                                      up_to_message_id=point["parent"])
+            except (OSError, ValueError, RuntimeError) as error:
+                self.add_note(f"Could not rewind: {error}", "cost")
+                return
+            core.save_session_settings(result.session_id, permission_mode=self.state.permission_mode,
+                                       model=self.state.model, effort=self.state.effort)
+            self.open_session(result.session_id)
+        else:
+            self.start_new_conversation()
+        composer = self.query_one("#composer", Composer)
+        composer.load_text(point["text"])
+        composer.move_cursor(composer.document.end)
+        self.add_note("↶ Rewound · edit the message and send it again. The original session is kept.")
 
     def send_next_queued(self) -> None:
         if self.queued_prompts and not self.busy:
@@ -2441,6 +2576,8 @@ class ClaudeChatApp(App):
             if event.get("model"):
                 self.active_model = event["model"]
             self.update_status()
+        elif kind in {"control_done", "control_error"} and event.get("request") == "rewind_files":
+            self.finish_file_rewind(kind == "control_done", event.get("error", ""))
         elif kind == "control_error":
             self.add_note(f"Could not apply {event.get('request', 'the change')} live: "
                           f"{event.get('error', 'unknown error')}", "cost")
@@ -3157,6 +3294,8 @@ class ClaudeChatApp(App):
                         pass
             self.add_note(f"Keep awake during active work: {'on' if self.state.keep_awake else 'off'} "
                           "· prevents idle sleep; a closed MacBook lid can still put it to sleep.")
+        elif command in ("/rewind", "/undo"):
+            self.action_rewind()
         elif command == "/session":
             self.action_chosen("session-current")
         elif command == "/fork":

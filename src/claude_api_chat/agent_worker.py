@@ -39,7 +39,15 @@ PARALLEL_WORK_GUIDANCE = (
     "batch independent tool calls in a single message, delegate separable investigations "
     "to subagents (in the background when you don't need the result right away), and run "
     "long commands in the background instead of waiting on them. When a user message "
-    "arrives mid-task, take it into account at your next step.")
+    "arrives mid-task, take it into account at your next step.\n"
+    "The interface shows your reply in order: text you write between tool calls appears "
+    "beside those calls, and each call is shown as one line with its result. For work with "
+    "three or more steps, keep a to-do list with TodoWrite; it is displayed live as your "
+    "plan. Between steps, write a short sentence on what you found or will do next, and "
+    "finish with a concise summary of what changed. Refer to files as Markdown links with "
+    "relative paths, such as [app.py](src/app.py) or [app.py:42](src/app.py:42); the user "
+    "can click them to preview the file. Text inside <bash-input> and <bash-stdout> tags "
+    "comes from shell commands the user ran themselves with !; treat it as context.")
 # The interface only needs a tool result's status, so keep its copy small.
 MAX_RESULT_PREVIEW_CHARS = 4000
 
@@ -212,6 +220,8 @@ async def run(args) -> None:
         cwd=args.cwd,
         include_partial_messages=True,
         max_buffer_size=MAX_SDK_MESSAGE_BYTES,
+        # Lets the user rewind files to their state before any prompt (/rewind).
+        enable_file_checkpointing=True,
         # Lets the user switch to bypassPermissions mid-session from the
         # interface; it does not enable that mode by itself.
         extra_args={"allow-dangerously-skip-permissions": None},
@@ -260,6 +270,8 @@ async def run(args) -> None:
                     await client.interrupt()
                 elif kind == "set_model":
                     await client.set_model(request.get("model") or None)
+                elif kind == "rewind_files":
+                    await client.rewind_files(str(request.get("message_id")))
                 else:
                     mode = request.get("mode")
                     await client.set_permission_mode("default" if mode == "manual" else mode)
@@ -289,7 +301,7 @@ async def run(args) -> None:
                         emit({"type": "task_error", "task_id": request.get("task_id"),
                               "error": str(error)})
                 elif request.get("type") in {"interrupt", "set_model", "set_permission_mode",
-                                             "context_usage"}:
+                                             "context_usage", "rewind_files"}:
                     # Live controls run alongside the turn instead of waiting for it.
                     task = asyncio.create_task(live_control(request))
                     control_tasks.add(task)

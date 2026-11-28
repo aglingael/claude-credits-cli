@@ -92,7 +92,7 @@ def result_summary(block: dict, result: dict) -> str:
         done = sum(isinstance(todo, dict) and todo.get("status") == "completed" for todo in todos)
         return f"Plan updated · {done}/{len(todos)} done"
     if not first:
-        return "Done" if name not in {"Bash", "Grep", "Glob"} else "No output"
+        return "Done" if name not in {"Bash", "Shell", "Grep", "Glob"} else "No output"
     summary = first[:110] + ("…" if len(first) > 110 else "")
     return summary + (f"  … +{lines - 1} lines" if lines > 1 else "")
 
@@ -244,3 +244,39 @@ def history_items(session_id: str, limit: int = 800) -> list[tuple]:
     except OSError:
         return []
     return [tuple(entry) for entry in items[-limit:]]
+
+
+def rewind_points(session_id: str) -> list[dict]:
+    """The user prompts of a session, newest first, as places to rewind to.
+
+    Each point has the prompt's ``uuid`` (for restoring files), the ``parent``
+    entry to fork the conversation up to, its ``text``, and its ``timestamp``.
+    """
+    path = core.session_file(session_id)
+    if not path:
+        return []
+    points = []
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (item.get("type") != "user" or item.get("isSidechain") or item.get("isMeta")
+                        or not item.get("uuid")):
+                    continue
+                content = (item.get("message") or {}).get("content")
+                if isinstance(content, list):
+                    if any(isinstance(block, dict) and block.get("type") == "tool_result" for block in content):
+                        continue
+                    content = "\n".join(block.get("text", "") for block in content
+                                        if isinstance(block, dict) and block.get("type") == "text")
+                if not isinstance(content, str) or not content.strip() or \
+                        content.lstrip().startswith(INTERNAL_PREFIXES):
+                    continue
+                points.append({"uuid": item["uuid"], "parent": item.get("parentUuid"),
+                               "text": content.strip(), "timestamp": item.get("timestamp", "")})
+    except OSError:
+        return []
+    return points[::-1]

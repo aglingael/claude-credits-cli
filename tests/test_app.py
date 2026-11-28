@@ -1800,15 +1800,29 @@ for number, line in enumerate(prompts, 1):
                 composer.load_text("!echo hello")
                 await pilot.pause()
                 self.assertTrue(app.query_one("#composer-row").has_class("shell-mode"))
-                with patch.object(app, "open_terminal") as open_terminal:
-                    app.action_send()
-                open_terminal.assert_called_once_with("echo hello", auto_run=True)
+                app.action_send()
+                for _ in range(100):  # The command runs in a background thread.
+                    await pilot.pause(0.05)
+                    if app.shell_context:
+                        break
+                shell_line = app.query(ToolLine).last()
+                self.assertEqual(str(shell_line.render()).splitlines(), ["● Shell(echo hello)", "  ⎿  hello"])
                 self.assertEqual(core.load_prompt_history(app.state.cwd), ["!echo hello"])
+                composer.insert("what did it print?")
+                app.action_send()
+                sent = json.loads(worker.stdin.getvalue().splitlines()[-1])["message"]["content"]
+                self.assertTrue(sent.startswith("<bash-input>echo hello</bash-input>"))
+                self.assertIn("<bash-stdout>hello", sent)
+                self.assertTrue(sent.endswith("what did it print?"))
+                self.assertEqual(app.shell_context, [])
+                app.busy = False
                 app.state.process = None
                 app.action_quit()
             reopened = ClaudeChatApp(args(cwd=root))
             async with reopened.run_test(size=(120, 30)) as pilot:
                 await pilot.pause()
+                await pilot.press("up")
+                self.assertEqual(reopened.query_one("#composer").text, "what did it print?")
                 await pilot.press("up")
                 self.assertEqual(reopened.query_one("#composer").text, "!echo hello")
                 reopened.action_quit()
@@ -1870,6 +1884,59 @@ for number, line in enumerate(prompts, 1):
             self.assertIn("told Claude: use make clean", str(app.query(".tool").last().render()))
             app.state.process = None
             app.action_quit()
+
+    async def test_rewind_branches_before_a_prompt_and_can_restore_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            session_id = str(uuid.uuid4())
+            path = Path(root) / "project" / f"{session_id}.jsonl"
+            path.parent.mkdir()
+            ids = [str(uuid.uuid4()) for _ in range(4)]
+            rows = [
+                {"type": "user", "uuid": ids[0], "parentUuid": None, "sessionId": session_id,
+                 "cwd": root, "timestamp": "2026-11-28T08:00:00Z", "message": {"role": "user", "content": "First idea"}},
+                {"type": "assistant", "uuid": ids[1], "parentUuid": ids[0], "sessionId": session_id, "cwd": root,
+                 "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "Done one."}]}},
+                {"type": "user", "uuid": ids[2], "parentUuid": ids[1], "sessionId": session_id, "cwd": root,
+                 "timestamp": "2026-11-28T08:05:00Z", "message": {"role": "user", "content": "Second idea"}},
+                {"type": "assistant", "uuid": ids[3], "parentUuid": ids[2], "sessionId": session_id, "cwd": root,
+                 "message": {"id": "m2", "role": "assistant", "content": [{"type": "text", "text": "Done two."}]}},
+            ]
+            path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+            with patch.object(core, "PROJECTS", Path(root)), \
+                 patch.object(core, "SESSION_MODES", Path(root) / "modes"):
+                from claude_api_chat.transcript import rewind_points
+                points = rewind_points(session_id)
+                self.assertEqual([point["text"] for point in points], ["Second idea", "First idea"])
+                self.assertEqual(points[0]["parent"], ids[1])
+                app = ClaudeChatApp(args(cwd=root))
+                async with app.run_test(size=(120, 30)) as pilot:
+                    await pilot.pause()
+                    app.state.session_id = session_id
+                    composer = app.query_one("#composer")
+                    composer.focus()
+                    await pilot.press("escape", "escape")
+                    await pilot.pause()
+                    self.assertIsInstance(app.screen, ChoicePicker)
+                    self.assertEqual(app.screen.choices[0][2], "Second idea")
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    forked = SimpleNamespace(session_id=str(uuid.uuid4()))
+                    with patch("claude_api_chat.tui.fork_session", return_value=forked) as fork, \
+                         patch.object(app, "open_session") as open_session:
+                        await pilot.press("enter")  # "Restore conversation" is preselected.
+                        await pilot.pause()
+                    self.assertEqual(fork.call_args.kwargs["up_to_message_id"], ids[1])
+                    open_session.assert_called_once_with(forked.session_id)
+                    self.assertEqual(composer.text, "Second idea")
+                    worker = FakeWorker()
+                    app.state.process = worker
+                    app.rewind(points[1], "code")
+                    self.assertEqual(json.loads(worker.stdin.getvalue().splitlines()[-1]),
+                                     {"type": "rewind_files", "message_id": ids[0]})
+                    app.receive_event(worker, {"type": "control_done", "request": "rewind_files"})
+                    self.assertIn("Files restored", str(app.query(".tool").last().render()))
+                    app.state.process = None
+                    app.action_quit()
 
 
 class FakeWorker:
