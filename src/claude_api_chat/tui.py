@@ -854,7 +854,7 @@ class ClaudeChatApp(App):
         yield Header()
         with Horizontal(id="status-row"):
             yield Static(id="status")
-            yield Button("Active 0 tasks · 0 agents", id="tasks-switch")
+            yield Button("Tasks: 0 · Agents: 0", id="tasks-switch")
             yield Button("manual ▾", id="mode-switch")
             yield Link("Actual balance: Console ↗", url=BILLING_URL, id="billing-status")
         with Horizontal(id="main-body"):
@@ -912,8 +912,7 @@ class ClaudeChatApp(App):
         task_count = sum(task_kind(task) == "Task" for task in active_tasks)
         agent_count = len(active_tasks) - task_count
         self.query_one("#tasks-switch", Button).label = (
-            f"Active {task_count} task{'s' if task_count != 1 else ''} · "
-            f"{agent_count} agent{'s' if agent_count != 1 else ''}")
+            f"Tasks: {task_count} · Agents: {agent_count}")
 
     def refresh_task_timers(self) -> None:
         if not any(task.get("status") not in FINISHED_TASK_STATES for task in self.background_tasks.values()):

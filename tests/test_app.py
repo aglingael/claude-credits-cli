@@ -472,7 +472,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                                             "description": "Build app", "task_type": "shell"})
                 app.receive_event(process, {"type": "task_updated", "task_id": "build-1",
                                             "patch": {"status": "completed"}})
-                self.assertEqual(str(app.query_one("#tasks-switch").label), "Active 0 tasks · 1 agent")
+                self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks: 0 · Agents: 1")
                 app.action_tasks()
                 await pilot.pause()
                 sidebar = app.query_one("#workspace-sidebar", WorkspaceSidebar)
@@ -493,7 +493,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.loads(process.stdin.getvalue().splitlines()[-1])["task_id"], "agent-1")
                 app.receive_event(process, {"type": "task_updated", "task_id": "agent-1",
                                             "patch": {"status": "killed"}})
-                self.assertEqual(str(app.query_one("#tasks-switch").label), "Active 0 tasks · 0 agents")
+                self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks: 0 · Agents: 0")
                 self.assertTrue(stop_button.disabled)
                 app.state.process = None
                 await pilot.press("escape")
@@ -527,7 +527,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                                         "description": "Build app", "task_type": "shell"})
             app.receive_event(process, {"type": "task_updated", "task_id": "build-1",
                                         "patch": {"status": "completed"}})
-            self.assertEqual(str(app.query_one("#tasks-switch").label), "Active 0 tasks · 0 agents")
+            self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks: 0 · Agents: 0")
             app.receive_event(process, {"type": "stream_event", "event": {
                 "delta": {"type": "text_delta", "text": "Build finished."}}})
             self.assertTrue(app.busy)
