@@ -14,7 +14,9 @@ from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient,
 from claude_agent_sdk.types import (AssistantMessage, ResultMessage, StreamEvent,
                                     SystemMessage, TextBlock, ToolResultBlock,
                                     ToolUseBlock, UserMessage, PermissionUpdate,
-                                    PermissionRuleValue)
+                                    PermissionRuleValue, TaskStartedMessage,
+                                    TaskProgressMessage, TaskNotificationMessage,
+                                    TaskUpdatedMessage)
 
 
 def emit(event: dict) -> None:
@@ -33,6 +35,24 @@ def serialize_block(block) -> dict:
 
 
 def serialize(message) -> dict | None:
+    if isinstance(message, TaskStartedMessage):
+        return {"type": "task_started", "task_id": message.task_id,
+                "description": message.description, "task_type": message.task_type,
+                "session_id": message.session_id}
+    if isinstance(message, TaskProgressMessage):
+        return {"type": "task_progress", "task_id": message.task_id,
+                "description": message.description, "usage": message.usage,
+                "last_tool_name": message.last_tool_name,
+                "session_id": message.session_id}
+    if isinstance(message, TaskNotificationMessage):
+        return {"type": "task_notification", "task_id": message.task_id,
+                "status": message.status, "summary": message.summary,
+                "output_file": message.output_file, "usage": message.usage,
+                "session_id": message.session_id}
+    if isinstance(message, TaskUpdatedMessage):
+        return {"type": "task_updated", "task_id": message.task_id,
+                "status": message.status or message.patch.get("status"),
+                "patch": message.patch, "session_id": message.session_id}
     if isinstance(message, StreamEvent):
         return {"type": "stream_event", "session_id": message.session_id, "event": message.event}
     if isinstance(message, AssistantMessage):
@@ -55,6 +75,10 @@ def serialize(message) -> dict | None:
 
 async def run(args) -> None:
     next_request_id = 0
+    requests: asyncio.Queue[dict | None] = asyncio.Queue()
+    permission_waiters: dict[int, asyncio.Future] = {}
+    permission_answers: dict[int, dict] = {}
+    input_closed = False
 
     async def can_use_tool(name, tool_input, context):
         nonlocal next_request_id
@@ -62,23 +86,22 @@ async def run(args) -> None:
         request_id = next_request_id
         emit({"type": "permission_request", "request_id": request_id,
               "tool": name, "input": tool_input})
-        while line := await asyncio.to_thread(sys.stdin.readline):
-            try:
-                answer = json.loads(line)
-            except ValueError:
-                continue
-            if answer.get("type") == "permission_response" and answer.get("request_id") == request_id:
-                if answer.get("allow"):
-                    updated = {**tool_input, "answers": answer.get("answers", {})} if name == "AskUserQuestion" else tool_input
-                    always = answer.get("always_tool") == name and name != "AskUserQuestion"
-                    permission_updates = [PermissionUpdate(
-                        type="addRules", rules=[PermissionRuleValue(tool_name=name)],
-                        behavior="allow", destination="localSettings",
-                    )] if always else None
-                    return PermissionResultAllow(updated_input=updated,
-                                                 updated_permissions=permission_updates)
-                return PermissionResultDeny(message="Denied by the user")
-        return PermissionResultDeny(message="Interface closed")
+        answer = permission_answers.pop(request_id, None)
+        if answer is None and not input_closed:
+            waiter = asyncio.get_running_loop().create_future()
+            permission_waiters[request_id] = waiter
+            answer = await waiter
+            permission_waiters.pop(request_id, None)
+        if answer and answer.get("allow"):
+            updated = {**tool_input, "answers": answer.get("answers", {})} if name == "AskUserQuestion" else tool_input
+            always = answer.get("always_tool") == name and name != "AskUserQuestion"
+            permission_updates = [PermissionUpdate(
+                type="addRules", rules=[PermissionRuleValue(tool_name=name)],
+                behavior="allow", destination="localSettings",
+            )] if always else None
+            return PermissionResultAllow(updated_input=updated,
+                                         updated_permissions=permission_updates)
+        return PermissionResultDeny(message="Denied by the user" if answer else "Interface closed")
 
     options = ClaudeAgentOptions(
         tools={"type": "preset", "preset": "claude_code"},
@@ -96,18 +119,74 @@ async def run(args) -> None:
     async with ClaudeSDKClient(options=options) as client:
         server_info = await client.get_server_info() if hasattr(client, "get_server_info") else None
         emit({"type": "command_catalog", "commands": (server_info or {}).get("commands", [])})
-        while line := await asyncio.to_thread(sys.stdin.readline):
-            try:
-                request = json.loads(line)
-                prompt = request["message"]["content"]
-            except (ValueError, KeyError, TypeError):
-                emit({"type": "result", "result": "Invalid message.", "is_error": True})
-                continue
-            await client.query(prompt)
-            async for message in client.receive_response():
+
+        async def read_input() -> None:
+            nonlocal input_closed
+            while line := await asyncio.to_thread(sys.stdin.readline):
+                try:
+                    request = json.loads(line)
+                except ValueError:
+                    continue
+                if request.get("type") == "permission_response":
+                    request_id = request.get("request_id")
+                    waiter = permission_waiters.get(request_id)
+                    if waiter and not waiter.done():
+                        waiter.set_result(request)
+                    else:
+                        permission_answers[request_id] = request
+                elif request.get("type") == "stop_task":
+                    try:
+                        await client.stop_task(request["task_id"])
+                    except Exception as error:
+                        emit({"type": "task_error", "task_id": request.get("task_id"),
+                              "error": str(error)})
+                else:
+                    await requests.put(request)
+            input_closed = True
+            for waiter in permission_waiters.values():
+                if not waiter.done():
+                    waiter.set_result(None)
+            await requests.put(None)
+
+        results: asyncio.Queue[None] = asyncio.Queue()
+
+        async def receive_all() -> None:
+            async for message in client.receive_messages():
                 event = serialize(message)
                 if event is not None:
                     emit(event)
+                if isinstance(message, ResultMessage):
+                    await results.put(None)
+
+        input_task = asyncio.create_task(read_input())
+        stream_task = asyncio.create_task(receive_all()) if hasattr(client, "receive_messages") else None
+        try:
+            while (request := await requests.get()) is not None:
+                try:
+                    prompt = request["message"]["content"]
+                except (KeyError, TypeError):
+                    emit({"type": "result", "result": "Invalid message.", "is_error": True})
+                    continue
+                await client.query(prompt)
+                if stream_task is None:
+                    async for message in client.receive_response():
+                        event = serialize(message)
+                        if event is not None:
+                            emit(event)
+                else:
+                    result_task = asyncio.create_task(results.get())
+                    done, _ = await asyncio.wait({result_task, stream_task},
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if stream_task in done and result_task not in done:
+                        result_task.cancel()
+                        error = stream_task.exception()
+                        raise RuntimeError("Claude event stream ended before a result") from error
+        finally:
+            input_task.cancel()
+            if stream_task:
+                stream_task.cancel()
+            await asyncio.gather(input_task, *( [stream_task] if stream_task else []),
+                                 return_exceptions=True)
 
 
 def main() -> int:

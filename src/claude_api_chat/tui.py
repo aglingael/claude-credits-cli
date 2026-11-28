@@ -30,6 +30,7 @@ from claude_agent_sdk import (fork_session, get_session_info, list_sessions,
 
 from . import core
 from .auth import BILLING_URL
+from .workspace_views import FilePanel, TaskPanel, WorkspaceSidebar, load_saved_tasks
 
 
 class Composer(TextArea):
@@ -165,6 +166,8 @@ class ActionHub(ModalScreen[str | None]):
         ("copy-id", "Session · Copy ID", "Copy the current session identifier"),
         ("new", "Session · Start new", "Start a new conversation in this directory"),
         ("slash", "Commands · Browse all", "Browse Claude and local slash commands"),
+        ("tasks", "Tasks · Background work", "Inspect running tasks and agents"),
+        ("files", "Files · Project explorer", "Browse artifacts and preview source files"),
         ("refresh-commands", "Commands · Refresh", "Reload commands for this project"),
         ("cost", "Usage · Cost and balance", "Show tracked spending and balance estimate"),
         ("model", "Settings · Model", "Set the model with /model"),
@@ -635,8 +638,12 @@ class ClaudeChatApp(App):
     #mode-switch { width: auto; min-width: 0; height: 1; padding: 0 1; margin-right: 1;
                    background: #34312e; color: #e0b875; }
     #mode-switch:hover, #mode-switch:focus { background: #704b3e; color: #fff4eb; }
+    #tasks-switch { width: auto; min-width: 0; height: 1; padding: 0 1; margin-right: 1;
+                    background: #34312e; color: #d9a28c; }
+    #tasks-switch:hover, #tasks-switch:focus { background: #704b3e; color: #fff4eb; }
     #billing-status { width: auto; height: 1; }
-    #conversation { height: 1fr; scrollbar-size: 1 1; padding: 1 2; align: center top; }
+    #main-body { height: 1fr; }
+    #conversation { width: 1fr; height: 1fr; scrollbar-size: 1 1; padding: 1 2; align: center top; }
     #slash-wrap { display: none; height: 12; max-height: 40%; align: center top; }
     #slash-wrap.visible { display: block; }
     #slash-heading { width: 88%; max-width: 132; height: 1; padding: 0 1;
@@ -671,6 +678,8 @@ class ClaudeChatApp(App):
         Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("ctrl+k", "command_menu", "Commands", priority=True),
         Binding("f2", "sessions", "Sessions"),
+        Binding("f3", "tasks", "Tasks"),
+        Binding("f4", "files", "Files"),
         Binding("pageup", "older", "Scroll up"),
         Binding("pagedown", "newer", "Scroll down"),
     ]
@@ -712,6 +721,7 @@ class ClaudeChatApp(App):
         self.sdk_descriptions: dict[str, str] = {}
         self.terminal_commands: set[str] = set()
         self.command_catalog_ready = False
+        self.background_tasks: dict[str, dict] = {}
 
     COMMAND_HELP = {
         "/help": "Open the actions window", "/sessions": "Browse sessions across projects and worktrees",
@@ -723,6 +733,10 @@ class ClaudeChatApp(App):
         "/exit": "Quit Claude Credits CLI", "/menu": "Open the actions window",
         "/fork": "Fork the active session", "/session": "Inspect the active session",
         "/worktrees": "Browse sessions in worktrees",
+        "/tasks": "Inspect background tasks and agents",
+        "/agents": "Inspect background agents",
+        "/files": "Explore project files and artifacts",
+        "/artifacts": "Explore generated project files",
     }
     CLAUDE_HELP = {
         "/compact": "Summarize the conversation to free context",
@@ -743,9 +757,12 @@ class ClaudeChatApp(App):
         yield Header()
         with Horizontal(id="status-row"):
             yield Static(id="status")
+            yield Button("Tasks 0", id="tasks-switch")
             yield Button("manual ▾", id="mode-switch")
             yield Link("Actual balance: Console ↗", url=BILLING_URL, id="billing-status")
-        yield VerticalScroll(id="conversation")
+        with Horizontal(id="main-body"):
+            yield VerticalScroll(id="conversation")
+            yield WorkspaceSidebar(self.state.cwd, self.background_tasks, id="workspace-sidebar")
         with Vertical(id="slash-wrap"):
             yield Static("SLASH COMMANDS  ·  type to filter", id="slash-heading")
             yield OptionList(id="slash-menu")
@@ -792,6 +809,9 @@ class ClaudeChatApp(App):
         self.query_one("#status", Static).update(
             status)
         self.query_one("#mode-switch", Button).label = f"{self.state.permission_mode} ▾"
+        active = sum(task.get("status") not in {"completed", "failed", "stopped", "killed"}
+                     for task in self.background_tasks.values())
+        self.query_one("#tasks-switch", Button).label = f"Tasks {active}"
 
     def on_resize(self, event: events.Resize) -> None:
         if self.is_mounted:
@@ -849,6 +869,8 @@ class ClaudeChatApp(App):
             self.action_command_menu()
         elif event.button.id == "mode-switch":
             self.push_screen(ModePicker(self.state.permission_mode), self.set_permission_mode)
+        elif event.button.id == "tasks-switch":
+            self.action_tasks()
 
     def action_command_menu(self) -> None:
         self.push_screen(ActionHub(), self.action_chosen)
@@ -896,6 +918,10 @@ class ClaudeChatApp(App):
             self.command("/new")
         elif action == "slash":
             self.action_slash_commands()
+        elif action == "tasks":
+            self.action_tasks()
+        elif action == "files":
+            self.action_files()
         elif action == "refresh-commands":
             self.close_process()
             self.reload_command_catalog()
@@ -933,6 +959,28 @@ class ClaudeChatApp(App):
             self.add_note(f"Permission mode: {mode} · applies from the next request")
             self.update_status()
         self.query_one("#composer", Composer).focus()
+
+    def action_tasks(self) -> None:
+        self.query_one("#workspace-sidebar", WorkspaceSidebar).show_mode("tasks")
+
+    def action_files(self) -> None:
+        self.query_one("#workspace-sidebar", WorkspaceSidebar).show_mode("files")
+
+    def open_project_file(self, path: Path) -> None:
+        root = self.state.cwd if path.resolve().is_relative_to(self.state.cwd.resolve()) else path.parent
+        self.push_screen(FilePanel(root, path))
+
+    def stop_background_task(self, task_id: str) -> None:
+        process = self.state.process
+        if process is None or process.poll() is not None:
+            self.notify("The Claude process is no longer running.")
+            return
+        try:
+            process.stdin.write(json.dumps({"type": "stop_task", "task_id": task_id}) + "\n")
+            process.stdin.flush()
+            self.add_note(f"Stopping background task {task_id}…")
+        except (BrokenPipeError, OSError, AttributeError):
+            self.notify("Could not stop the task.")
 
     def prompt_session_metadata(self, kind: str) -> None:
         if not self.state.session_id:
@@ -1228,6 +1276,23 @@ class ClaudeChatApp(App):
             self.sdk_commands.update("/" + command.lstrip("/") for command in event.get("slash_commands", []))
             self.terminal_commands = {"/" + command.lstrip("/") for command in event.get("terminal_slash_commands", [])}
             self.refresh_slash()
+        elif kind in {"task_started", "task_progress", "task_notification", "task_updated"}:
+            task_id = event.get("task_id")
+            if task_id:
+                task = self.background_tasks.setdefault(task_id, {"task_id": task_id})
+                task.update({key: value for key, value in event.items()
+                             if key not in {"type", "task_id", "patch"} and value is not None})
+                task.update(event.get("patch") or {})
+                if kind == "task_started":
+                    task.setdefault("status", "running")
+                elif kind == "task_notification":
+                    task["status"] = event.get("status", "completed")
+                self.update_status()
+                self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
+                if isinstance(self.screen, TaskPanel):
+                    self.screen.refresh_tasks()
+        elif kind == "task_error":
+            self.add_note(f"Task {event.get('task_id', '?')}: {event.get('error', 'unknown error')}", "cost")
         elif kind == "permission_request":
             if event.get("tool") == "AskUserQuestion":
                 self.ask_questions(process, event)
@@ -1390,6 +1455,10 @@ class ClaudeChatApp(App):
             self.show_sessions(query=value)
         elif command == "/worktrees":
             self.show_sessions("worktrees", query=value)
+        elif command in ("/tasks", "/agents"):
+            self.action_tasks()
+        elif command in ("/files", "/artifacts"):
+            self.action_files()
         elif command == "/session":
             self.action_chosen("session-current")
         elif command == "/fork":
@@ -1406,6 +1475,8 @@ class ClaudeChatApp(App):
             self.close_process()
             self.state.session_id = None
             self.initial_session = None
+            self.background_tasks.clear()
+            self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
             self.query_one("#conversation", VerticalScroll).remove_children()
             self.add_note("New conversation ready.")
             self.update_status()
@@ -1433,6 +1504,7 @@ class ClaudeChatApp(App):
             if command == "/mode": self.state.permission_mode = value
             if command == "/cwd":
                 self.state.cwd = path
+                self.query_one("#workspace-sidebar", WorkspaceSidebar).set_root(path)
                 self.state.session_id = None
                 self.initial_session = None
                 self.reload_command_catalog()
@@ -1478,9 +1550,14 @@ class ClaudeChatApp(App):
         self.close_process()
         self.state.session_id = session_id
         self.initial_session = session_id
+        self.background_tasks = load_saved_tasks(core.session_file(session_id))
+        sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
+        sidebar.tasks = self.background_tasks
+        sidebar.refresh_tasks()
         info = get_session_info(session_id)
         if info and info.cwd and Path(info.cwd).is_dir():
             self.state.cwd = Path(info.cwd)
+        sidebar.set_root(self.state.cwd)
         self.reload_command_catalog()
         area = self.query_one("#conversation", VerticalScroll)
         area.remove_children()

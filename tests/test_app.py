@@ -4,6 +4,7 @@ from pathlib import Path
 import io
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 import uuid
@@ -15,7 +16,9 @@ from claude_api_chat import auth
 from claude_api_chat import agent_worker
 from claude_api_chat.agent_worker import serialize
 from claude_api_chat.tui import ActionHub, ApprovalScreen, ClaudeChatApp, SessionDetails, history
-from claude_agent_sdk.types import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
+from claude_api_chat.workspace_views import FilePanel, TaskPanel, WorkspaceSidebar, load_saved_tasks
+from claude_agent_sdk.types import (AssistantMessage, ResultMessage, TaskStartedMessage,
+                                    TaskUpdatedMessage, TextBlock, ToolUseBlock)
 from claude_agent_sdk import SDKSessionInfo
 
 
@@ -67,6 +70,18 @@ class TranscriptTests(unittest.TestCase):
                 self.assertEqual(history(session_id),
                                  [("user", "Ship it"), ("assistant", "First step.\n\nDone."),
                                   ("user", "Thanks")])
+
+    def test_saved_background_tasks_include_agents_and_terminal_status(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "session.jsonl"
+            path.write_text("\n".join(json.dumps(item) for item in [
+                {"type": "system", "subtype": "task_started", "task_id": "agent-1",
+                 "description": "Review code", "task_type": "subagent"},
+                {"type": "system", "subtype": "task_updated", "task_id": "agent-1",
+                 "patch": {"status": "completed"}},
+            ]), encoding="utf-8")
+            self.assertEqual(load_saved_tasks(path)["agent-1"]["status"], "completed")
+            self.assertEqual(load_saved_tasks(path)["agent-1"]["task_type"], "subagent")
 
     def test_agent_sdk_events_keep_tool_type_and_cost(self):
         message = AssistantMessage(content=[TextBlock("Hello"), ToolUseBlock(
@@ -121,6 +136,54 @@ class TranscriptTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tasks_and_files_panels(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "sample.py"
+            source.write_text("print('hello')\n", encoding="utf-8")
+            image = Path(root) / "photo.png"
+            image.write_bytes(b"\x89PNG\r\n\x1a\n")
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(110, 34)) as pilot:
+                await pilot.pause()
+                process = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+                app.state.process = process
+                app.receive_event(process, {"type": "task_started", "task_id": "agent-1",
+                                            "description": "Review code", "task_type": "subagent"})
+                self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks 1")
+                app.action_tasks()
+                await pilot.pause()
+                sidebar = app.query_one("#workspace-sidebar", WorkspaceSidebar)
+                self.assertTrue(sidebar.has_class("visible"))
+                self.assertEqual(sidebar.mode, "tasks")
+                await pilot.click("#workspace-expand")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, TaskPanel)
+                self.assertIn("Agent", str(app.screen.query_one("#task-list").get_option_at_index(0).prompt))
+                await pilot.click("#stop-task")
+                self.assertEqual(json.loads(process.stdin.getvalue())["task_id"], "agent-1")
+                app.receive_event(process, {"type": "task_updated", "task_id": "agent-1",
+                                            "patch": {"status": "killed"}})
+                self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks 0")
+                app.state.process = None
+                await pilot.press("escape")
+                app.action_files()
+                await pilot.pause()
+                self.assertEqual(sidebar.mode, "files")
+                await pilot.click("#workspace-expand")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, FilePanel)
+                panel = app.screen
+                panel.preview_file(source)
+                await pilot.pause()
+                self.assertEqual(panel.selected_path, source.resolve())
+                self.assertEqual(type(panel.query_one("#file-preview Static").content).__name__, "Syntax")
+                panel.preview_file(image)
+                await pilot.pause()
+                self.assertIn("Open externally", str(panel.query_one("#file-preview Static").render()))
+                with patch("claude_api_chat.workspace_views.open_external") as open_file:
+                    await pilot.click("#reveal-file")
+                    open_file.assert_called_once_with(image.resolve(), reveal=True)
+                app.action_quit()
     async def test_wide_conversation_uses_readable_column(self):
         app = ClaudeChatApp(args())
         async with app.run_test(size=(160, 42)) as pilot:
@@ -320,7 +383,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertTrue(app.slash_visible)
             self.assertGreater(len(app.slash_matches), 5)
-            self.assertEqual(app.slash_matches[0], "/balance")
+            self.assertIn(app.slash_matches[0], app.COMMAND_HELP)
             self.assertFalse(any(command.startswith("/_") for command in app.slash_matches))
             await pilot.press("down", "tab")
             await pilot.pause()
@@ -458,6 +521,57 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0]["commands"][0]["description"], "A project command")
         self.assertEqual(events[1]["type"], "permission_request")
         self.assertEqual(events[2]["total_cost_usd"], 0.01)
+
+    async def test_worker_receives_background_task_updates_after_result(self):
+        events = []
+        released = threading.Event()
+
+        class Input:
+            def __init__(self):
+                self.first = True
+
+            def readline(self):
+                if self.first:
+                    self.first = False
+                    return '{"message":{"content":"start work"}}\n'
+                released.wait(2)
+                return ""
+
+        class FakeClient:
+            def __init__(self, options):
+                self.options = options
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            async def get_server_info(self):
+                return {}
+
+            async def query(self, prompt):
+                self.prompt = prompt
+
+            async def receive_messages(self):
+                yield TaskStartedMessage(subtype="task_started", data={}, task_id="agent-1",
+                                         description="Review changes", uuid="u1", session_id="s1",
+                                         task_type="subagent")
+                yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1,
+                                    is_error=False, num_turns=1, session_id="s1",
+                                    result="working", total_cost_usd=0.01)
+                await asyncio.sleep(0.01)
+                yield TaskUpdatedMessage(subtype="task_updated", data={}, task_id="agent-1",
+                                         patch={"status": "completed"}, status="completed")
+                released.set()
+
+        with patch.object(agent_worker, "ClaudeSDKClient", FakeClient), \
+             patch.object(agent_worker, "emit", events.append), \
+             patch.object(sys, "stdin", Input()):
+            await agent_worker.run(args(cwd=str(Path.cwd()), resume=None,
+                                        permission_mode="manual"))
+        self.assertEqual([event["type"] for event in events],
+                         ["command_catalog", "task_started", "result", "task_updated"])
 
     async def test_worker_starts_in_bypass_mode(self):
         clients = []

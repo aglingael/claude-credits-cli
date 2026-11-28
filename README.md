@@ -1,7 +1,7 @@
 # Claude Credits CLI
 
 **A terminal coding agent for the API credits included with eligible Claude Max, Ultra, and Team plans.**
-ocumentation](https://aglingael.github.io/claude-credits-cli/) · [Source code](https://github.com/aglingael/claude-credits-cli)
+[Documentation](https://aglingael.github.io/claude-credits-cli/) · [Source code](https://github.com/aglingael/claude-credits-cli)
 
 Claude Credits CLI uses the Claude Agent SDK to inspect projects, edit files, run commands, and chat in a full-screen terminal interface. It works on macOS, Linux, and Windows in a terminal supported by Textual. This is an independent project and is not affiliated with Anthropic.
 
@@ -54,6 +54,8 @@ The full-screen interface renders Markdown, balanced tables, tool calls, and the
 The session picker shows compact one-line rows with a separate detail preview. Its scope buttons switch between all projects, the current project, and worktrees. Search matches full paths and session IDs even when rows shorten them. Saved conversations group consecutive Claude steps under one speaker label and omit internal notifications. User messages have balanced spacing in their shaded area. The default `manual` mode prompts for actions that need permission: choose **Allow once**, **Always allow tool** (saved for this project), or **Deny**. Select the permission mode from the visible status control or type `/mode` to open the picker. `/mode bypassPermissions` skips permission prompts for all tools during this run, including resumed sessions; `--permission-mode bypassPermissions` starts in that mode. Other modes are `acceptEdits`, `auto`, `dontAsk`, and `plan`. Use `--classic` for output in the current terminal instead of the full-screen interface.
 
 ## Help
+
+F3 or `/tasks` opens a collapsible side panel for background tasks and agents. Select a task for details, to stop it, or to open its output file. F4 or `/files` opens the project file tree beside the conversation. Select a file for a larger terminal preview: source code and HTML have syntax highlighting, and Markdown is rendered. Images, PDFs, and other binary files can be opened with the system app or revealed in the file manager. **Expand** opens a full task or file window; **Hide** closes the side panel. `/agents` and `/artifacts` are aliases. Artifacts saved in the project appear in the file tree.
 
 - `claude-credits --help`: startup options.
 - `claude-credits auth --help`: API key commands.
