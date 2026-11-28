@@ -55,7 +55,7 @@ The session picker shows compact one-line rows with a separate detail preview. I
 
 ## Help
 
-F3 or `/tasks` opens a collapsible side panel for background tasks and agents. Select a task for details, to stop it, or to open its output file. F4 or `/files` opens the project file tree beside the conversation. Select a file for a larger terminal preview: source code and HTML have syntax highlighting, and Markdown is rendered. Images, PDFs, and other binary files can be opened with the system app or revealed in the file manager. **Expand** opens a full task or file window; **Hide** closes the side panel. `/agents` and `/artifacts` are aliases. Artifacts saved in the project appear in the file tree.
+F3 or `/tasks` opens a collapsible side panel for background tasks and agents. Select a task for details, to stop it, or to open its output file. F4 or `/files` opens the local project file tree beside the conversation. Select a file for a larger terminal preview: source code and HTML have syntax highlighting, and Markdown is rendered. Open HTML in a browser for its visual rendering; images, PDFs, and other binary files can be opened with the system app or revealed in the file manager. **Expand** opens a full task or file window; **Hide** closes the side panel. `/agents` is an alias for `/tasks`. Files generated in the project appear in the tree. Claude.ai artifacts are hosted remotely and are not listed by `/files`; a regular Claude API key cannot read them. `/artifacts` explains this limitation.
 
 - `claude-credits --help`: startup options.
 - `claude-credits auth --help`: API key commands.

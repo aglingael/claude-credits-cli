@@ -167,7 +167,7 @@ class ActionHub(ModalScreen[str | None]):
         ("new", "Session · Start new", "Start a new conversation in this directory"),
         ("slash", "Commands · Browse all", "Browse Claude and local slash commands"),
         ("tasks", "Tasks · Background work", "Inspect running tasks and agents"),
-        ("files", "Files · Project explorer", "Browse artifacts and preview source files"),
+        ("files", "Files · Project explorer", "Browse local files and preview source code"),
         ("refresh-commands", "Commands · Refresh", "Reload commands for this project"),
         ("cost", "Usage · Cost and balance", "Show tracked spending and balance estimate"),
         ("model", "Settings · Model", "Set the model with /model"),
@@ -735,8 +735,8 @@ class ClaudeChatApp(App):
         "/worktrees": "Browse sessions in worktrees",
         "/tasks": "Inspect background tasks and agents",
         "/agents": "Inspect background agents",
-        "/files": "Explore project files and artifacts",
-        "/artifacts": "Explore generated project files",
+        "/files": "Explore local project files and generated outputs",
+        "/artifacts": "Explain Claude.ai artifacts and local outputs",
     }
     CLAUDE_HELP = {
         "/compact": "Summarize the conversation to free context",
@@ -1457,8 +1457,11 @@ class ClaudeChatApp(App):
             self.show_sessions("worktrees", query=value)
         elif command in ("/tasks", "/agents"):
             self.action_tasks()
-        elif command in ("/files", "/artifacts"):
+        elif command == "/files":
             self.action_files()
+        elif command == "/artifacts":
+            self.add_note("Claude.ai artifacts are hosted remotely and cannot be listed with a regular API key. "
+                          "Use /files for local project outputs, or open an artifact link in your browser.")
         elif command == "/session":
             self.action_chosen("session-current")
         elif command == "/fork":
