@@ -826,7 +826,7 @@ class ClaudeChatApp(App):
         "/tasks": "Inspect background tasks and agents",
         "/agents": "Inspect background agents",
         "/files": "Explore local project files and generated outputs",
-        "/artifacts": "Explain Claude.ai artifacts and local outputs",
+        "/artifact-help": "Explain Claude.ai publishing and local HTML previews",
         "/mcp": "Add, inspect, authenticate, and manage MCP connectors",
         "/skills": "Install, list, and remove Claude Code skills",
         "/terminal": "Open the integrated command terminal",
@@ -1380,7 +1380,7 @@ class ClaudeChatApp(App):
             if not prompt.startswith("/") or " " in prompt:
                 self.slash_dismissed = False
             return
-        commands = set(self.COMMAND_HELP) | set(self.CLAUDE_HELP) | self.sdk_commands
+        commands = set(self.COMMAND_HELP) | set(self.CLAUDE_HELP) | (self.sdk_commands - {"/artifacts"})
         matches = sorted(
             (command for command in commands
              if command.startswith(prompt) and not command.startswith("/_")),
@@ -1890,7 +1890,7 @@ class ClaudeChatApp(App):
         elif command == "/skills":
             self.skills_command(value)
             return True
-        elif command == "/artifacts":
+        elif command in ("/artifact-help", "/artifacts"):
             self.add_note("Claude.ai Artifact publishing requires a claude.ai-signed-in Claude Code session; "
                           "API-key sessions cannot publish, and the Agent SDK has Artifacts off by default. "
                           "Use /files to preview local HTML and Markdown, or publish them through your own "
