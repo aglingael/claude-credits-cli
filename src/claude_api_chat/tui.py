@@ -164,6 +164,15 @@ class ConversationScroll(VerticalScroll):
         super().__init__(**kwargs)
         self.follow_tail = True
 
+    def on_mount(self) -> None:
+        # Markdown may finish layout after the first refresh. Keep catching up
+        # while following, even if no further stream event arrives.
+        self.set_interval(0.1, self._keep_tail)
+
+    def _keep_tail(self) -> None:
+        if self.follow_tail and self.scroll_y < self.max_scroll_y:
+            self.scroll_end(animate=False, immediate=True, x_axis=False)
+
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
         if new_value < old_value and new_value < self.max_scroll_y:

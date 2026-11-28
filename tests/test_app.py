@@ -579,6 +579,10 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             reply.update("Beginning of a streamed answer.\n\n" + "More output. " * 120)
             app.scroll_if_following()
             await pilot.pause()
+            for _ in range(20):
+                if area.is_vertical_scroll_end:
+                    break
+                await pilot.pause(0.1)
             self.assertTrue(area.is_vertical_scroll_end)
             composer = app.query_one("#composer", Composer)
             composer.insert("\n".join(f"Prompt line {index}" for index in range(20)))
