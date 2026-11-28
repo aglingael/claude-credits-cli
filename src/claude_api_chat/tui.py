@@ -42,7 +42,7 @@ from .auth import BILLING_URL
 from .workspace_views import (FINISHED_TASK_STATES, FilePanel, TaskPanel, WorkspaceSidebar,
                               load_saved_tasks, save_task_cache, task_kind)
 from .integration_views import McpPanel, SkillsPanel, TerminalPanel
-from .transcript import ToolLine, history_items, todo_lines, tool_name
+from .transcript import ToolLine, history_items, todo_lines, tool_details, tool_label, tool_name
 
 
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -796,45 +796,79 @@ class TextPrompt(ModalScreen[str | None]):
 
 
 class ApprovalScreen(ModalScreen[str]):
-    CSS = """
-    ApprovalScreen { align: center middle; background: #10100fcc; }
-    #approval { width: 80%; max-width: 100; height: auto; max-height: 24; border: round #d4a66a;
-                background: #242320; padding: 1 2; }
-    #approval-detail { height: auto; max-height: 12; overflow-y: auto; }
-    .approval-context, .question-context { color: #d9a28c; text-style: bold; }
-    #approval-hint { height: 2; color: #a99e96; margin-top: 1; }
-    #approval-buttons { height: 1; margin-top: 1; }
-    #approval-buttons Button { width: auto; min-width: 14; height: 1; margin-right: 1; }
-    #approval-buttons Button:focus { background: #704b3e; color: #fff4eb; text-style: bold; }
+    """Claude Code-style permission prompt: a readable preview and 1/2/3 answers.
+
+    Dismisses with "allow", "always", "deny", or "deny" plus a newline and the
+    instructions Claude should follow instead.
     """
 
-    def __init__(self, tool: str, tool_input: dict, context: str = "") -> None:
+    CSS = """
+    ApprovalScreen { align: center middle; background: #10100fcc; }
+    #approval { width: 84%; max-width: 116; height: auto; max-height: 90%; border: round #d4a66a;
+                background: #242320; padding: 1 2; }
+    #approval-title { color: #f4eee8; text-style: bold; }
+    #approval-detail { height: auto; max-height: 18; overflow-y: auto; margin: 1 0;
+                       padding: 0 1; background: #1c1b19; }
+    .approval-context, .question-context { color: #d9a28c; text-style: bold; }
+    #approval-question { color: #e8e2dc; }
+    #approval-buttons { height: 1; margin-top: 1; }
+    #approval-buttons Button { width: auto; min-width: 8; height: 1; margin-right: 1; }
+    #approval-buttons Button:focus { background: #704b3e; color: #fff4eb; text-style: bold; }
+    #approval-feedback { margin-top: 1; }
+    #approval-hint { height: 1; color: #a99e96; }
+    """
+
+    def __init__(self, tool: str, tool_input: dict, context: str = "", cwd: Path | None = None) -> None:
         super().__init__()
         self.tool = tool
         self.tool_input = tool_input
         self.context = context
+        self.cwd = cwd or Path.cwd()
+
+    def preview(self) -> Text:
+        block = {"name": self.tool, "input": self.tool_input}
+        if self.tool == "Bash" and isinstance(self.tool_input.get("command"), str):
+            text = Text(self.tool_input["command"], style="bold #e8e2dc")
+            if self.tool_input.get("description"):
+                text.append("\n" + str(self.tool_input["description"]), style="italic #a99e96")
+            return text
+        rows = tool_details(block, None)
+        if rows:
+            return Text("\n").join(rows)
+        return Text("\n".join(f"{key}: {value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)}"
+                              for key, value in self.tool_input.items()), style="#d6cbc3")
 
     def compose(self) -> ComposeResult:
+        block = {"name": self.tool, "input": self.tool_input}
         with VerticalScroll(id="approval"):
             if self.context:
                 yield Label(self.context, classes="approval-context")
-            yield Label(f"Allow Claude to use {self.tool}?")
-            yield Static(json.dumps(self.tool_input, ensure_ascii=False, indent=2), id="approval-detail")
-            yield Static("Always allow remembers this tool for this project.\n"
-                         "Use Settings → Permissions for an allow-all mode.", id="approval-hint")
+            yield Label(tool_label(block, self.cwd), id="approval-title")
+            yield Static(self.preview(), id="approval-detail")
+            yield Label("Do you want to proceed?", id="approval-question")
             with Horizontal(id="approval-buttons"):
-                yield Button("Allow once", id="allow", variant="success")
-                yield Button("Always allow tool", id="always")
-                yield Button("Deny", id="deny", variant="error")
+                yield Button("1 Yes", id="allow", variant="success")
+                yield Button(f"2 Yes, always allow {self.tool} in this project", id="always")
+                yield Button("3 No", id="deny", variant="error")
+            yield Input(placeholder="Or tell Claude what to do instead, then Enter…", id="approval-feedback")
+            yield Static("1/2/3 or ←→ Enter · Esc denies", id="approval-hint")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(event.button.id)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        feedback = event.value.strip()
+        self.dismiss("deny\n" + feedback if feedback else "deny")
 
     def on_mount(self) -> None:
         self.query_one("#allow", Button).focus()
 
     def on_key(self, event: events.Key) -> None:
-        if event.key in ("left", "right"):
+        typing = isinstance(self.focused, Input)
+        if not typing and event.key in ("1", "2", "3"):
+            self.dismiss({"1": "allow", "2": "always", "3": "deny"}[event.key])
+            event.stop()
+        elif not typing and event.key in ("left", "right"):
             ids = ("deny", "allow", "always")
             current = self.focused.id if self.focused else "deny"
             index = ids.index(current) if current in ids else 0
@@ -1166,6 +1200,7 @@ class ClaudeChatApp(App):
         self.message_tokens = 0
         self.running_tools: dict[str, str] = {}
         self.context_usage: dict | None = None
+        self._title_cache: tuple[str | None, float, str] = (None, 0.0, "")
 
     COMMAND_HELP = {
         "/help": "Open the actions window", "/sessions": "Browse sessions across projects and worktrees",
@@ -1300,6 +1335,7 @@ class ClaudeChatApp(App):
         # The project stays visible where the prompt is typed, even when narrow.
         self.query_one("#composer-row", Horizontal).border_title = (
             "📁 " + middle_ellipsis(core.display_path(cwd), max(20, self.size.width - 12)))
+        self.sub_title = self.current_title()
         status_widget = self.query_one("#status", Static)
         status_widget.update(status)
         status_widget.tooltip = (f"Claude works in: {cwd}\nSession: {self.state.session_id or 'new'}"
@@ -1333,6 +1369,20 @@ class ClaudeChatApp(App):
         self.query_one("#tasks-switch", Button).label = (
             f"Tasks: {task_count} · Agents: {agent_count}")
         self.refresh_activity()
+
+    def current_title(self) -> str:
+        """The session's title for the header; Claude names sessions after a few turns."""
+        session_id = self.state.session_id
+        if not session_id:
+            return "New conversation"
+        cached_id, checked_at, title = self._title_cache
+        if cached_id != session_id or time.monotonic() - checked_at > 30:
+            try:
+                title = self.session_title(session_id)
+            except (OSError, ValueError, RuntimeError):
+                title = f"session {session_id[:8]}"
+            self._title_cache = (session_id, time.monotonic(), title)
+        return title
 
     def refresh_task_timers(self) -> None:
         if not any(task.get("status") not in FINISHED_TASK_STATES for task in self.background_tasks.values()):
@@ -2430,10 +2480,7 @@ class ClaudeChatApp(App):
             if event.get("tool") == "AskUserQuestion":
                 self.ask_questions(process, event)
             else:
-                self.push_screen(ApprovalScreen(event.get("tool", "tool"), event.get("input") or {}),
-                                 lambda choice: self.answer_permission(
-                                     process, event["request_id"], choice != "deny",
-                                     always_tool=event.get("tool") if choice == "always" else None))
+                self.request_approval(process, event)
         elif kind == "stream_event":
             stream = event.get("event") or {}
             delta = stream.get("delta") or {}
@@ -2604,11 +2651,7 @@ class ClaudeChatApp(App):
             if event.get("tool") == "AskUserQuestion":
                 self.ask_questions(run.process, event, context=context)
             else:
-                self.push_screen(ApprovalScreen(event.get("tool", "tool"), event.get("input") or {},
-                                                context=context),
-                                 lambda choice: self.answer_permission(
-                                     run.process, event["request_id"], choice != "deny",
-                                     always_tool=event.get("tool") if choice == "always" else None))
+                self.request_approval(run.process, event, context, run.cwd)
         elif kind in {"task_started", "task_progress", "task_notification", "task_updated"}:
             if apply_task_event(run.tasks, event):
                 save_task_cache(run.session_id, run.tasks)
@@ -2758,6 +2801,8 @@ class ClaudeChatApp(App):
 
     def append_text(self, chunk: str) -> None:
         self.finish_thinking()
+        if self.current_reply is None and self.turn_text:
+            self.turn_text += "\n\n"  # A new block after tools: keep copies readable.
         segment = self.text_segment()
         self.segment_is_placeholder = False
         self.injection_pending = False  # Claude is writing after the message.
@@ -2854,8 +2899,22 @@ class ClaudeChatApp(App):
 
         self.push_screen(QuestionScreen(question, context), chosen)
 
+    def request_approval(self, process: subprocess.Popen, event: dict, context: str = "",
+                         cwd: Path | None = None) -> None:
+        tool = event.get("tool", "tool")
+
+        def chosen(choice: str | None) -> None:
+            decision, _, feedback = (choice or "deny").partition("\n")
+            self.answer_permission(process, event["request_id"], decision in ("allow", "always"),
+                                   always_tool=tool if decision == "always" else None,
+                                   message=feedback.strip() or None)
+
+        self.push_screen(ApprovalScreen(tool, event.get("input") or {}, context,
+                                        cwd or self.state.cwd), chosen)
+
     def answer_permission(self, process: subprocess.Popen, request_id: int, allowed: bool,
-                          answers: dict | None = None, always_tool: str | None = None) -> None:
+                          answers: dict | None = None, always_tool: str | None = None,
+                          message: str | None = None) -> None:
         shown = process is self.state.process
         if not shown and self.background_run(process) is None or process.poll() is not None:
             return
@@ -2864,6 +2923,8 @@ class ClaudeChatApp(App):
             response["answers"] = answers
         if allowed and always_tool:
             response["always_tool"] = always_tool
+        if not allowed and message:
+            response["message"] = message  # Claude continues with these instructions.
         try:
             process.stdin.write(json.dumps(response) + "\n")
             process.stdin.flush()
@@ -2876,7 +2937,8 @@ class ClaudeChatApp(App):
         if shown:  # Notes belong to the conversation on screen.
             self.add_note("✓ Answer sent" if answers is not None else
                           (f"✓ Always allow {always_tool} in this project" if always_tool else
-                           "✓ Action allowed" if allowed else "✗ Action denied"))
+                           "✓ Action allowed" if allowed else
+                           f"✗ Denied · told Claude: {message}" if message else "✗ Action denied"))
 
     def process_ended(self, process: subprocess.Popen) -> None:
         if process is self.state.process:

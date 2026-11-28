@@ -1122,6 +1122,40 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[1]["type"], "permission_request")
         self.assertEqual(events[2]["total_cost_usd"], 0.01)
 
+    async def test_denial_with_instructions_reaches_claude(self):
+        decisions = []
+
+        class FakeClient:
+            def __init__(self, options):
+                self.options = options
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            async def get_server_info(self):
+                return {}
+
+            async def query(self, prompt):
+                pass
+
+            async def receive_response(self):
+                decisions.append(await self.options.can_use_tool("Bash", {"command": "rm x"}, None))
+                yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1,
+                                    is_error=False, num_turns=1, session_id="s1", result="ok")
+
+        lines = '{"message":{"content":"go"}}\n' + json.dumps(
+            {"type": "permission_response", "request_id": 1, "allow": False,
+             "message": "use make clean"}) + "\n"
+        with patch.object(agent_worker, "ClaudeSDKClient", FakeClient), \
+             patch.object(agent_worker, "emit"), \
+             patch.object(sys, "stdin", io.StringIO(lines)):
+            await agent_worker.run(args(cwd=str(Path.cwd()), resume=None, permission_mode="manual"))
+        self.assertEqual(decisions[0].behavior, "deny")
+        self.assertIn("use make clean", decisions[0].message)
+
     async def test_expected_sdk_permission_advisory_is_not_shown_at_startup(self):
         class FakeClient:
             def __init__(self, options):
@@ -1678,7 +1712,7 @@ for number, line in enumerate(prompts, 1):
                 read_line = app.query(ToolLine).first()
                 self.assertEqual(str(read_line.render()).splitlines(),
                                  ["● Read(app.py)", "  ⎿  Read 1 line"])
-                self.assertEqual(app.last_response, "Let me check.All fixed.")
+                self.assertEqual(app.last_response, "Let me check.\n\nAll fixed.")
                 self.assertEqual(len(app.query(".speaker.assistant-label")), 1)
                 self.assertFalse(app.query_one("#activity").has_class("visible"))
                 self.assertEqual(len([note for note in app.query(".cost")
@@ -1804,6 +1838,36 @@ for number, line in enumerate(prompts, 1):
             await pilot.click(line)
             await pilot.pause()
             self.assertNotIn("3 passed", str(line.render()))
+            app.state.process = None
+            app.action_quit()
+
+    async def test_approval_shows_a_readable_preview_and_accepts_instructions(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            app.receive_event(worker, {"type": "permission_request", "request_id": 3, "tool": "Edit",
+                                       "input": {"file_path": "app.py", "old_string": "a - b",
+                                                 "new_string": "a + b"}})
+            await pilot.pause()
+            detail = str(app.screen.query_one("#approval-detail").render())
+            self.assertEqual(detail.splitlines(), ["- a - b", "+ a + b"])
+            self.assertEqual(str(app.screen.query_one("#approval-title").render()), "Edit(app.py)")
+            await pilot.press("2")
+            await pilot.pause()
+            response = json.loads(worker.stdin.getvalue().splitlines()[-1])
+            self.assertEqual((response["allow"], response["always_tool"]), (True, "Edit"))
+            app.receive_event(worker, {"type": "permission_request", "request_id": 4, "tool": "Bash",
+                                       "input": {"command": "rm -rf build", "description": "Clean"}})
+            await pilot.pause()
+            self.assertIn("rm -rf build", str(app.screen.query_one("#approval-detail").render()))
+            app.screen.query_one("#approval-feedback").focus()
+            await pilot.press(*"use make clean", "enter")
+            await pilot.pause()
+            response = json.loads(worker.stdin.getvalue().splitlines()[-1])
+            self.assertEqual((response["allow"], response["message"]), (False, "use make clean"))
+            self.assertIn("told Claude: use make clean", str(app.query(".tool").last().render()))
             app.state.process = None
             app.action_quit()
 

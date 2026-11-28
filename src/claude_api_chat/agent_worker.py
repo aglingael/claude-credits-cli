@@ -182,6 +182,10 @@ async def run(args) -> None:
             )] if always else None
             return PermissionResultAllow(updated_input=updated,
                                          updated_permissions=permission_updates)
+        if answer and isinstance(answer.get("message"), str) and answer["message"].strip():
+            # "No, and tell Claude what to do differently", as in Claude Code.
+            return PermissionResultDeny(message="The user denied this action and said: "
+                                        + answer["message"].strip())
         return PermissionResultDeny(message="Denied by the user" if answer else "Interface closed")
 
     mcp_servers = {"browser": browser_server(browser)}
