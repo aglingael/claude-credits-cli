@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,8 @@ import time
 import unicodedata
 import uuid
 
+from platformdirs import user_data_path
+
 try:
     import readline  # Enable Up/Down navigation through this session's input history.
 except ImportError:
@@ -28,6 +31,8 @@ except ImportError:
 
 
 PROJECTS = Path.home() / ".claude" / "projects"
+SESSION_MODES = user_data_path("claude-credits-cli") / "session-modes"
+PERMISSION_MODES = frozenset(("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions"))
 COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
 COMMANDS = ("/help", "/multi", "/sessions", "/resume", "/new", "/clear",
             "/model", "/effort", "/mode", "/cwd", "/status", "/cost",
@@ -335,6 +340,41 @@ def session_file(session_id):
     return next(PROJECTS.glob(f"*/{session_id}.jsonl"), None)
 
 
+def session_mode_path(session_id: str) -> Path:
+    return SESSION_MODES / (hashlib.sha256(session_id.encode("utf-8")).hexdigest() + ".json")
+
+
+def load_session_mode(session_id: str) -> str | None:
+    try:
+        uuid.UUID(session_id)
+    except ValueError:
+        return None
+    try:
+        data = json.loads(session_mode_path(session_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    mode = data.get("permission_mode") if isinstance(data, dict) and data.get("session_id") == session_id else None
+    return mode if mode in PERMISSION_MODES else None
+
+
+def save_session_mode(session_id: str | None, mode: str | None) -> None:
+    if not session_id or mode not in PERMISSION_MODES:
+        return
+    try:
+        uuid.UUID(session_id)
+    except ValueError:
+        return
+    target = session_mode_path(session_id)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps({"session_id": session_id, "permission_mode": mode}),
+                             encoding="utf-8")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def session_metadata(path):
     cwd = title = None
     try:
@@ -471,6 +511,8 @@ class ChatState:
     model: str | None = None
     effort: str | None = None
     permission_mode: str | None = None
+    default_permission_mode: str = "manual"
+    permission_mode_override: bool = False
     max_budget_usd: float | None = None
     process: subprocess.Popen | None = None
     last_response: str = ""
@@ -509,6 +551,8 @@ def close_process(state, force=False):
 def set_session(state, session_id):
     close_process(state)
     state.session_id = session_id
+    state.permission_mode = (state.default_permission_mode if state.permission_mode_override else
+                             load_session_mode(session_id) or state.default_permission_mode)
     path = session_file(session_id)
     if path:
         saved_cwd, _ = session_metadata(path)
@@ -592,6 +636,7 @@ def local_command(prompt, state):
     elif command in ("/new", "/clear"):
         close_process(state)
         state.session_id = None
+        state.permission_mode = state.default_permission_mode
         state.last_response = ""
         print(colored("New session will start with the next message.", "2"))
     elif command == "/model":
@@ -612,6 +657,7 @@ def local_command(prompt, state):
         if value in ("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions"):
             close_process(state)
             state.permission_mode = value
+            save_session_mode(state.session_id, value)
             print(colored(f"Permissions: {value}", "2"))
         else:
             print("Modes: manual, acceptEdits, auto, dontAsk, plan, bypassPermissions")
@@ -622,6 +668,7 @@ def local_command(prompt, state):
                 close_process(state)
                 state.cwd = directory
                 state.session_id = None
+                state.permission_mode = state.default_permission_mode
                 print(colored(f"Directory: {directory}  |  new session", "2"))
             else:
                 print("Directory not found.")
@@ -672,6 +719,8 @@ def chat(args):
     state = ChatState(
         cwd=Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd(),
         model=args.model, effort=args.effort, permission_mode=args.permission_mode or "manual",
+        default_permission_mode=args.permission_mode or "manual",
+        permission_mode_override=args.permission_mode is not None,
         max_budget_usd=args.max_budget_usd,
         starting_balance_usd=args.starting_balance_usd,
     )
@@ -742,6 +791,8 @@ def chat(args):
                     print(line, end="", flush=True)
                     continue
                 if event.get("session_id"):
+                    if state.session_id != event["session_id"]:
+                        save_session_mode(event["session_id"], state.permission_mode)
                     state.session_id = event["session_id"]
                 kind = event.get("type")
                 if kind == "permission_request":

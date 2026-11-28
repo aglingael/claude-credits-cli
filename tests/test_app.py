@@ -39,6 +39,20 @@ def args(**overrides):
 
 
 class TranscriptTests(unittest.TestCase):
+    def test_permission_mode_is_saved_per_session_in_classic_mode(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(core, "SESSION_MODES", Path(root)):
+            first, second = str(uuid.uuid4()), str(uuid.uuid4())
+            state = core.ChatState(cwd=Path(root), permission_mode="manual")
+            state.session_id = first
+            core.local_command("/mode bypassPermissions", state)
+            self.assertEqual(core.load_session_mode(first), "bypassPermissions")
+            core.set_session(state, second)
+            self.assertEqual(state.permission_mode, "manual")
+            core.set_session(state, first)
+            self.assertEqual(state.permission_mode, "bypassPermissions")
+            core.local_command("/new", state)
+            self.assertEqual(state.permission_mode, "manual")
+
     def test_mcp_manager_uses_bundled_cli_and_user_scope(self):
         with patch.object(mcp_config, "BUNDLED_CLI", Path(__file__)), \
              patch.object(mcp_config.subprocess, "call", return_value=0) as call:
@@ -185,6 +199,41 @@ class TranscriptTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_permission_mode_is_restored_on_resume_and_new_session_resets(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(core, "SESSION_MODES", Path(root)):
+            first, second = str(uuid.uuid4()), str(uuid.uuid4())
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(90, 28)) as pilot:
+                app.state.session_id = first
+                app.set_permission_mode("bypassPermissions")
+                self.assertEqual(core.load_session_mode(first), "bypassPermissions")
+                app.open_session(second)
+                self.assertEqual(app.state.permission_mode, "manual")
+                app.open_session(first)
+                self.assertEqual(app.state.permission_mode, "bypassPermissions")
+                self.assertIn("bypassPermissions", str(app.query_one("#mode-switch").label))
+                app.command("/new")
+                self.assertEqual(app.state.permission_mode, "manual")
+                app.state.session_id = None
+                app.set_permission_mode("acceptEdits")
+                worker = object()
+                app.state.process = worker
+                app.receive_event(worker, {"type": "system", "session_id": second})
+                self.assertEqual(core.load_session_mode(second), "acceptEdits")
+                app.state.process = None
+                app.action_quit()
+
+            resumed = ClaudeChatApp(args(cwd=root, resume=second))
+            async with resumed.run_test(size=(90, 28)):
+                self.assertEqual(resumed.state.permission_mode, "acceptEdits")
+                resumed.action_quit()
+
+            overridden = ClaudeChatApp(args(cwd=root, resume=second,
+                                            permission_mode="plan"))
+            async with overridden.run_test(size=(90, 28)):
+                self.assertEqual(overridden.state.permission_mode, "plan")
+                overridden.action_quit()
+
     async def test_claude_can_open_views_without_stopping_its_response(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "result.py"

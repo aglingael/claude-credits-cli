@@ -779,6 +779,8 @@ class ClaudeChatApp(App):
             ui_enabled=True,
             model=args.model, effort=args.effort,
             permission_mode=args.permission_mode or "manual",
+            default_permission_mode=args.permission_mode or "manual",
+            permission_mode_override=args.permission_mode is not None,
             max_budget_usd=args.max_budget_usd,
         )
         self.initial_session = args.resume
@@ -1075,6 +1077,7 @@ class ClaudeChatApp(App):
         if mode != self.state.permission_mode:
             self.close_process()
             self.state.permission_mode = mode
+            core.save_session_mode(self.state.session_id, mode)
             self.add_note(f"Permission mode: {mode} · applies from the next request")
             self.update_status()
         self.query_one("#composer", Composer).focus()
@@ -1350,6 +1353,9 @@ class ClaudeChatApp(App):
         except (OSError, ValueError, RuntimeError) as error:
             self.add_note(f"Could not fork session: {error}", "cost")
             return
+        source_mode = (self.state.permission_mode if session_id == self.state.session_id else
+                       core.load_session_mode(session_id) or self.state.default_permission_mode)
+        core.save_session_mode(result.session_id, source_mode)
         self.open_session(result.session_id)
         self.add_note(f"Forked from {session_id[:8]} · original session preserved.")
 
@@ -1544,6 +1550,8 @@ class ClaudeChatApp(App):
         if process is not self.state.process:
             return
         if event.get("session_id"):
+            if self.state.session_id != event["session_id"]:
+                core.save_session_mode(event["session_id"], self.state.permission_mode)
             self.state.session_id = event["session_id"]
             self.update_status()
         kind = event.get("type")
@@ -1900,6 +1908,7 @@ class ClaudeChatApp(App):
         elif command in ("/new", "/clear"):
             self.close_process()
             self.state.session_id = None
+            self.state.permission_mode = self.state.default_permission_mode
             self.initial_session = None
             self.background_tasks.clear()
             self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
@@ -1927,11 +1936,14 @@ class ClaudeChatApp(App):
             self.close_process()
             if command == "/model": self.state.model = value
             if command == "/effort": self.state.effort = value
-            if command == "/mode": self.state.permission_mode = value
+            if command == "/mode":
+                self.state.permission_mode = value
+                core.save_session_mode(self.state.session_id, value)
             if command == "/cwd":
                 self.state.cwd = path
                 self.query_one("#workspace-sidebar", WorkspaceSidebar).set_root(path)
                 self.state.session_id = None
+                self.state.permission_mode = self.state.default_permission_mode
                 self.initial_session = None
                 self.reload_command_catalog()
             self.add_note(f"{command[1:]}: {value}")
@@ -1975,6 +1987,10 @@ class ClaudeChatApp(App):
     def open_session(self, session_id: str) -> None:
         self.close_process()
         self.state.session_id = session_id
+        self.state.permission_mode = (
+            self.state.default_permission_mode if self.state.permission_mode_override else
+            core.load_session_mode(session_id) or self.state.default_permission_mode
+        )
         self.initial_session = session_id
         self.background_tasks = load_saved_tasks(core.session_file(session_id))
         sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
