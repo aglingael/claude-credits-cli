@@ -2,6 +2,7 @@ import json
 import asyncio
 from pathlib import Path
 import io
+import os
 import shlex
 import sys
 import tempfile
@@ -25,9 +26,10 @@ from claude_api_chat import power
 from claude_api_chat.terminal_runner import TerminalRunner
 from claude_api_chat.browser_tools import Browser, server as browser_server
 from claude_api_chat.agent_worker import serialize
-from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ClaudeChatApp,
-                                  Composer, ConversationScroll,
-                                  SessionDetails, history, local_link_path, shell_command)
+from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ChoicePicker,
+                                  ClaudeChatApp, Composer, ConversationScroll,
+                                  SessionDetails, history, local_link_path, pasted_image_paths,
+                                  shell_command)
 from claude_api_chat.integration_views import McpPanel, SkillsPanel, TerminalPanel
 from claude_api_chat.workspace_views import (FilePanel, TaskPanel, WorkspaceSidebar,
                                               load_saved_tasks, save_task_cache, task_duration,
@@ -259,6 +261,9 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         last_session = patch.object(core, "LAST_SESSION", Path(storage.name) / "last-session.json")
         last_session.start()
         self.addCleanup(last_session.stop)
+        model_cache = patch.object(core, "MODEL_CACHE", Path(storage.name) / "models.json")
+        model_cache.start()
+        self.addCleanup(model_cache.stop)
 
     async def test_last_session_shortcut_keeps_new_chat_until_selected(self):
         with tempfile.TemporaryDirectory() as root, \
@@ -338,8 +343,8 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 app.command("/mode bypassPermissions")
                 self.assertEqual(core.load_session_mode(first), "bypassPermissions")
                 self.assertEqual(core.load_session_settings(first)["model"], "opus")
-                self.assertIn("Model: opus · Effort: high",
-                              str(app.query_one("#model-status").render()))
+                self.assertEqual(str(app.query_one("#model-switch").label), "Opus ▾")
+                self.assertEqual(str(app.query_one("#effort-switch").label), "effort high ▾")
                 app.open_session(second)
                 self.assertEqual(app.state.permission_mode, "manual")
                 self.assertEqual((app.state.model, app.state.effort), (None, None))
@@ -386,7 +391,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((reopened.state.permission_mode, reopened.state.model,
                                   reopened.state.effort), ("bypassPermissions", "sonnet", "xhigh"))
                 self.assertIn("bypassPermissions", str(reopened.query_one("#mode-switch").label))
-                self.assertIn("Effort: xhigh", str(reopened.query_one("#model-status").render()))
+                self.assertEqual(str(reopened.query_one("#effort-switch").label), "effort xhigh ▾")
                 reopened.action_quit()
 
     async def test_claude_can_open_views_without_stopping_its_response(self):
@@ -1316,6 +1321,475 @@ for number, line in enumerate(sys.stdin, 1):
             self.assertIn(app.clipboard, "Easy selection")
             self.assertGreaterEqual(len(app.clipboard), 5)
             app.action_quit()
+
+    async def test_slash_selection_inserts_commands_and_values_without_running_them(self):
+        app = ClaudeChatApp(args())
+        ran = []
+        original = app.command
+        app.command = lambda prompt: (ran.append(prompt), original(prompt))[1]
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            composer = app.query_one("#composer")
+            await pilot.press("/", "h", "e", "l", "enter")
+            await pilot.pause()
+            self.assertEqual(composer.text, "/help ")
+            self.assertEqual(ran, [])
+            self.assertNotIsInstance(app.screen, ActionHub)
+            composer.clear()
+            await pilot.press("/", "m", "o", "d", "e", "l", "tab")
+            await pilot.pause()
+            self.assertEqual(composer.text, "/model ")
+            self.assertTrue(app.slash_visible)
+            self.assertIn("/model sonnet", app.slash_matches)
+            composer.load_text("/model so")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertEqual(composer.text, "/model sonnet")
+            self.assertFalse(app.slash_visible)
+            self.assertEqual(ran, [])
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertEqual(ran, ["/model sonnet"])
+            self.assertEqual(app.state.model, "sonnet")
+            composer.load_text("/effort ")
+            await pilot.pause()
+            self.assertIn("/effort xhigh", app.slash_matches)
+            composer.load_text("/cost")
+            await pilot.pause()
+            await pilot.press("enter")  # Fully typed: nothing to complete, so it runs.
+            await pilot.pause()
+            self.assertEqual(ran[-1], "/cost")
+            app.action_quit()
+
+    async def test_status_bar_pickers_show_and_change_real_model_and_effort(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(160, 30)) as pilot:
+            await pilot.pause()
+            process = object()
+            app.state.process = process
+            app.receive_event(process, {"type": "command_catalog", "commands": [], "models": [
+                {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)",
+                 "description": "Use the default model", "supportedEffortLevels": ["low", "high", "max"]},
+                {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5", "displayName": "Sonnet",
+                 "description": "Sonnet 5.5 · Efficient"}]})
+            app.state.process = None
+            self.assertEqual(json.loads(core.MODEL_CACHE.read_text())["models"][1]["value"], "sonnet")
+            self.assertEqual(str(app.query_one("#model-switch").label), "Model: Opus 5.5 (default) ▾")
+            self.assertEqual(str(app.query_one("#effort-switch").label), "Effort: high (default) ▾")
+            await pilot.click("#model-switch")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ChoicePicker)
+            self.assertEqual([value for value, _, _ in app.screen.choices][:2], ["default", "sonnet"])
+            await pilot.press("down", "enter")
+            await pilot.pause()
+            self.assertEqual(app.state.model, "sonnet")
+            self.assertEqual(str(app.query_one("#model-switch").label), "Model: Sonnet 5.5 ▾")
+            app.state.model = None
+            app.update_status()
+            await pilot.click("#effort-switch")
+            await pilot.pause()
+            self.assertEqual([value for value, _, _ in app.screen.choices],
+                             ["default", "low", "high", "max"])
+            await pilot.press("end", "enter")
+            await pilot.pause()
+            self.assertEqual(app.state.effort, "max")
+            self.assertEqual(str(app.query_one("#effort-switch").label), "Effort: max ▾")
+            worker = object()
+            app.state.process = worker
+            app.receive_event(worker, {"type": "system", "model": "claude-fable-5-2"})
+            self.assertIn("Fable 5.2", str(app.query_one("#model-switch").label))
+            app.state.process = None
+            app.action_quit()
+
+    async def test_settings_changed_during_a_response_apply_after_it(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            app.busy = True
+            app.current_reply = app.add_message("assistant", " ")
+            app.command("/effort low")
+            self.assertIs(app.state.process, worker)
+            self.assertTrue(app.restart_after_turn)
+            app.receive_event(worker, {"type": "result", "result": "done", "total_cost_usd": 0.01})
+            self.assertIsNone(app.state.process)
+            self.assertTrue(worker.stopped)
+            self.assertEqual(app.state.effort, "low")
+            app.action_quit()
+
+    async def test_working_session_continues_in_background_while_another_is_open(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(core, "SESSION_MODES", Path(root)):
+            first, second = str(uuid.uuid4()), str(uuid.uuid4())
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause()
+                worker = FakeWorker()
+                app.state.process = worker
+                app.state.session_id = first
+                app.previous_process_total = 0.0  # Cost recorded when the process started.
+                app.busy = True
+                app.current_reply = app.add_message("assistant", " ")
+                app.open_session(second)
+                self.assertFalse(worker.stopped)
+                self.assertEqual(app.state.session_id, second)
+                self.assertFalse(app.busy)
+                self.assertEqual(app.working_session_ids(), {first})
+                self.assertIn("▶ 1", str(app.query_one("#status").render()))
+                self.assertIn("1 other session(s) working", app.query_one("#status").tooltip)
+                app.receive_event(worker, {"type": "stream_event", "event": {
+                    "delta": {"type": "text_delta", "text": "hidden"}}})
+                self.assertEqual(app.reply_text, "")
+                app.receive_event(worker, {"type": "permission_request", "request_id": 4,
+                                           "tool": "Bash", "input": {"command": "pwd"}})
+                await pilot.pause()
+                self.assertIsInstance(app.screen, ApprovalScreen)
+                self.assertIn("Background session", app.screen.context)
+                await pilot.click("#allow")
+                await pilot.pause()
+                self.assertEqual(json.loads(worker.stdin.getvalue())["request_id"], 4)
+                app.open_session(first)
+                self.assertIs(app.state.process, worker)
+                self.assertTrue(app.busy)
+                self.assertEqual(app.background_runs, [])
+                app.receive_event(worker, {"type": "stream_event", "event": {
+                    "delta": {"type": "text_delta", "text": "visible"}}})
+                self.assertEqual(app.reply_text, "visible")
+                app.command("/new")
+                self.assertEqual(len(app.background_runs), 1)
+                self.assertIn(str(app.state.cwd), str(app.query(".tool").last().render()))
+                app.receive_event(worker, {"type": "result", "result": "done",
+                                           "total_cost_usd": 0.02})
+                self.assertEqual(app.background_runs, [])
+                self.assertTrue(worker.stopped)
+                self.assertAlmostEqual(app.tool_spend, 0.02)
+                app.action_quit()
+
+    async def test_quit_asks_again_while_background_sessions_work(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            app.busy = True
+            app.command("/new")
+            app.action_quit()
+            self.assertTrue(app.is_running)
+            self.assertFalse(worker.stopped)
+            app.action_quit()
+            self.assertTrue(worker.stopped)
+
+    async def test_dropped_and_pasted_images_are_sent_as_content_blocks(self):
+        with tempfile.TemporaryDirectory() as root:
+            image = Path(root) / "My Screen.png"
+            image.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            self.assertEqual(pasted_image_paths(shlex.quote(str(image))), [image.resolve()])
+            if os.name != "nt":  # Backslash escapes are a POSIX terminal convention.
+                self.assertEqual(pasted_image_paths(str(image).replace(" ", "\\ ") + " "),
+                                 [image.resolve()])
+            self.assertEqual(pasted_image_paths(image.resolve().as_uri()), [image.resolve()])
+            self.assertEqual(pasted_image_paths("hello world"), [])
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause()
+                composer = app.query_one("#composer")
+                composer.insert("Look at")
+                composer.post_message(events.Paste(shlex.quote(str(image))))
+                await pilot.pause()
+                self.assertEqual(composer.text, "Look at [Image #1] ")
+                composer.insert("please")
+                worker = FakeWorker()
+                app.state.process = worker
+                app.action_send()
+                content = json.loads(worker.stdin.getvalue())["message"]["content"]
+                self.assertEqual(content[0]["type"], "image")
+                self.assertEqual(content[0]["source"]["media_type"], "image/png")
+                self.assertEqual(content[1], {"type": "text", "text": "Look at [Image #1] please"})
+                self.assertEqual(app.attachments, {})
+                app.state.process = None
+                app.busy = False
+                app.action_quit()
+
+    async def test_prompts_can_be_sent_or_queued_while_claude_works(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            composer = app.query_one("#composer")
+            composer.insert("first task")
+            await pilot.press("enter")
+            self.assertTrue(app.busy)
+            self.assertEqual(str(app.query_one("#send").label), "Send now")
+            self.assertTrue(app.query_one("#queue").display)
+            self.assertIn("Ctrl+T", str(app.query_one("#hint").render()))
+            composer.insert("also check the tests")
+            await pilot.press("enter")
+            sent = [json.loads(line)["message"]["content"] for line in worker.stdin.getvalue().splitlines()]
+            self.assertEqual(sent, ["first task", "also check the tests"])
+            self.assertIn("You · sent while Claude works",
+                          [str(label.render()) for label in app.query(".user-label")])
+            composer.insert("then write the changelog")
+            await pilot.press("ctrl+t")
+            self.assertEqual(len(worker.stdin.getvalue().splitlines()), 2)
+            self.assertEqual(str(app.query_one("#queue").label), "Queue 1")
+            app.receive_event(worker, {"type": "stream_event", "event": {
+                "delta": {"type": "text_delta", "text": "Both done."}}})
+            app.receive_event(worker, {"type": "result", "result": "Both done.", "total_cost_usd": 0.01})
+            await pilot.pause()
+            self.assertTrue(app.busy)  # The queued prompt went out as the next turn.
+            self.assertEqual(json.loads(worker.stdin.getvalue().splitlines()[-1])["message"]["content"],
+                             "then write the changelog")
+            self.assertEqual(app.queued_prompts, [])
+            app.receive_event(worker, {"type": "result", "result": "Written.", "total_cost_usd": 0.02})
+            self.assertFalse(app.busy)
+            self.assertFalse(app.query_one("#queue").display)
+            app.state.process = None
+            app.action_quit()
+
+    async def test_message_sent_as_a_turn_ends_is_answered_in_a_follow_up(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            app.current_process_has_results = True
+            app.query_one("#composer").insert("start")
+            app.action_send()
+            app.receive_event(worker, {"type": "stream_event", "event": {
+                "delta": {"type": "text_delta", "text": "Finished."}}})
+            app.query_one("#composer").insert("one more thing")
+            app.action_send()
+            placeholder = app.current_reply
+            app.receive_event(worker, {"type": "result", "result": "Finished.", "total_cost_usd": 0.01})
+            self.assertFalse(app.busy)
+            self.assertIn("answers this message next", placeholder.source)
+            app.receive_event(worker, {"type": "stream_event", "event": {
+                "delta": {"type": "text_delta", "text": "Here is the extra thing."}}})
+            self.assertTrue(app.busy)
+            self.assertIsNot(app.current_reply, placeholder)
+            app.receive_event(worker, {"type": "result", "result": "Here is the extra thing.",
+                                       "total_cost_usd": 0.02})
+            self.assertFalse(app.busy)
+            app.state.process = None
+            app.action_quit()
+
+    async def test_ctrl_c_interrupts_cleanly_and_keeps_the_process(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            composer = app.query_one("#composer")
+            composer.insert("long job")
+            app.action_send()
+            composer.insert("queued idea")
+            app.action_queue()
+            await pilot.press("ctrl+c")
+            self.assertEqual(json.loads(worker.stdin.getvalue().splitlines()[-1]), {"type": "interrupt"})
+            self.assertFalse(worker.stopped)
+            self.assertEqual(composer.text, "queued idea")
+            self.assertEqual(app.queued_prompts, [])
+            app.receive_event(worker, {"type": "result", "result": "", "is_error": True,
+                                       "total_cost_usd": 0.01})
+            self.assertFalse(app.busy)
+            self.assertIs(app.state.process, worker)
+            self.assertIn("Interrupted", app.current_reply.source)
+            self.assertFalse(any("Claude error" in str(note.render()) for note in app.query(".cost")))
+            composer.clear()
+            composer.insert("again")
+            app.action_send()
+            await pilot.press("ctrl+c", "ctrl+c")  # A second press force-stops it.
+            self.assertTrue(worker.stopped)
+            self.assertFalse(app.busy)
+            self.assertIsNone(app.state.process)
+            app.action_quit()
+
+    async def test_permission_mode_and_model_change_live_during_a_response(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            app.busy = True
+            app.current_reply = app.add_message("assistant", " ")
+            app.set_permission_mode("acceptEdits")
+            app.command("/model sonnet")
+            requests = [json.loads(line) for line in worker.stdin.getvalue().splitlines()]
+            self.assertEqual(requests, [{"type": "set_permission_mode", "mode": "acceptEdits"},
+                                        {"type": "set_model", "model": "sonnet"}])
+            self.assertIs(app.state.process, worker)
+            self.assertFalse(app.restart_after_turn)
+            self.assertIn("acceptEdits", str(app.query_one("#mode-switch").label))
+            app.receive_event(worker, {"type": "control_error", "request": "set_model",
+                                       "error": "unknown model"})
+            self.assertIn("unknown model", str(app.query(".cost").last().render()))
+            app.state.process = None
+            app.busy = False
+            app.action_quit()
+
+
+class FakeWorker:
+    """Stand-in for a live worker process."""
+
+    def __init__(self):
+        self.stdin = io.StringIO()
+        self.stdout = self.stderr = None
+        self.stopped = False
+
+    def poll(self):
+        return 0 if self.stopped else None
+
+    def wait(self, timeout=None):
+        self.stopped = True
+        return 0
+
+    def terminate(self):
+        self.stopped = True
+
+    kill = terminate
+
+
+class WorkerAndModelHelperTests(unittest.IsolatedAsyncioTestCase):
+    def test_model_labels_show_real_models(self):
+        catalog = [{"value": "default", "resolvedModel": "claude-opus-5-5"},
+                   {"value": "claude-fable-5-2[1m]", "resolvedModel": "claude-fable-5-2"},
+                   {"value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001"}]
+        self.assertEqual(core.model_label(None, catalog), "Opus 5.5 (default)")
+        self.assertEqual(core.model_label("claude-fable-5-2[1m]", catalog), "Fable 5.2 (1M context)")
+        self.assertEqual(core.model_label("haiku", catalog), "Haiku 4.5")
+        self.assertEqual(core.model_label("claude-sonnet-4-5", catalog), "Sonnet 4.5")
+        self.assertEqual(core.model_label(None, catalog, "claude-sonnet-5-5"), "Sonnet 5.5 (default)")
+        with patch.dict("os.environ", {"CLAUDE_CODE_EFFORT_LEVEL": "medium"}):
+            self.assertEqual(core.effort_label(None), "medium (default)")
+
+    def test_large_tool_results_are_compacted_for_the_interface(self):
+        from claude_agent_sdk.types import ToolResultBlock, UserMessage
+        message = UserMessage(content=[ToolResultBlock(tool_use_id="t1", content=[
+            {"type": "image", "source": {"type": "base64", "data": "A" * 2_000_000}},
+            {"type": "text", "text": "x" * 10_000}])])
+        event = serialize(message)
+        self.assertLess(len(json.dumps(event)), 10_000)
+        self.assertTrue(event["message"]["content"][0]["content"][0]["omitted"])
+
+    async def test_worker_sends_images_and_raises_the_message_size_limit(self):
+        clients, events = [], []
+
+        class FakeClient:
+            def __init__(self, options):
+                self.options = options
+                clients.append(self)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            async def get_server_info(self):
+                return {"commands": [], "models": [{"value": "opus"}]}
+
+            async def query(self, prompt):
+                self.messages = [message async for message in prompt]
+
+            async def receive_response(self):
+                yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1,
+                                    is_error=False, num_turns=1, session_id="s1", result="ok")
+
+        blocks = [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                               "data": "AAAA"}},
+                  {"type": "text", "text": "what is this?"}]
+
+        class Input:
+            """Never reaches EOF on its own, like an open pipe."""
+
+            def __init__(self):
+                self.lines = [json.dumps({"message": {"content": blocks}}) + "\n"]
+
+            def readline(self):
+                if self.lines:
+                    return self.lines.pop(0)
+                threading.Event().wait(60)
+                return ""
+
+        with patch.object(agent_worker, "ClaudeSDKClient", FakeClient), \
+             patch.object(agent_worker, "emit", events.append), \
+             patch.object(sys, "stdin", Input()):
+            task = asyncio.create_task(agent_worker.run(args(
+                cwd=str(Path.cwd()), resume=None, permission_mode="manual")))
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                if any(event["type"] == "result" for event in events):
+                    break
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(clients[0].options.max_buffer_size, agent_worker.MAX_SDK_MESSAGE_BYTES)
+        self.assertEqual(clients[0].messages[0]["message"]["content"], blocks)
+        self.assertEqual(events[0]["models"], [{"value": "opus"}])
+        self.assertEqual(agent_worker.stream_ended_message(ValueError("too big")),
+                         "Claude event stream ended before a result: too big")
+
+    async def test_worker_forwards_mid_turn_messages_and_live_controls_at_once(self):
+        calls, events = [], []
+        turn_done = asyncio.Event()
+
+        class FakeClient:
+            def __init__(self, options):
+                self.options = options
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            async def get_server_info(self):
+                return {}
+
+            async def query(self, prompt):
+                calls.append(("query", prompt))
+
+            async def set_permission_mode(self, mode):
+                calls.append(("mode", mode))
+
+            async def set_model(self, model):
+                calls.append(("model", model))
+
+            async def interrupt(self):
+                calls.append(("interrupt",))
+                turn_done.set()
+
+            async def receive_messages(self):
+                await turn_done.wait()  # The first turn is still running throughout.
+                yield ResultMessage(subtype="error_during_execution", duration_ms=1, duration_api_ms=1,
+                                    is_error=True, num_turns=1, session_id="s1", result="")
+
+        lines = ['{"message":{"content":"long task"}}', '{"message":{"content":"and this too"}}',
+                 '{"type":"set_permission_mode","mode":"manual"}', '{"type":"set_model","model":"opus"}',
+                 '{"type":"interrupt"}']
+
+        class Input:
+            def readline(self):
+                if lines:
+                    return lines.pop(0) + "\n"
+                threading.Event().wait(60)
+                return ""
+
+        with patch.object(agent_worker, "ClaudeSDKClient", FakeClient), \
+             patch.object(agent_worker, "emit", events.append), \
+             patch.object(sys, "stdin", Input()):
+            task = asyncio.create_task(agent_worker.run(args(
+                cwd=str(Path.cwd()), resume=None, permission_mode="manual")))
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if any(event["type"] == "result" for event in events):
+                    break
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(calls, [("query", "long task"), ("query", "and this too"),
+                                 ("mode", "default"), ("model", "opus"), ("interrupt",)])
+        self.assertIn({"type": "control_done", "request": "interrupt"}, events)
 
 
 if __name__ == "__main__":

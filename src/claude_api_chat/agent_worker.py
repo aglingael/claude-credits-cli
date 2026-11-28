@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import AsyncIterator
 from dataclasses import asdict
 import json
 import os
 from pathlib import Path
 import sys
+import threading
 import warnings
 
 from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient,
@@ -26,8 +28,44 @@ from .power import KeepAwake
 from .terminal_runner import TerminalRunner
 
 
+# Screenshots and large tool outputs easily exceed the SDK's 1 MiB default;
+# exceeding it kills the SDK message reader and ends the session.
+MAX_SDK_MESSAGE_BYTES = 64 * 1024 * 1024
+# The interface stays usable while Claude works; say so, so Claude favors
+# concurrent work over strictly sequential steps.
+PARALLEL_WORK_GUIDANCE = (
+    "This interface lets the user keep working while you work: they can send messages "
+    "mid-task, change settings, and switch sessions. Run independent work in parallel: "
+    "batch independent tool calls in a single message, delegate separable investigations "
+    "to subagents (in the background when you don't need the result right away), and run "
+    "long commands in the background instead of waiting on them. When a user message "
+    "arrives mid-task, take it into account at your next step.")
+# The interface only needs a tool result's status, so keep its copy small.
+MAX_RESULT_PREVIEW_CHARS = 4000
+
+
 def emit(event: dict) -> None:
     print(json.dumps(event, ensure_ascii=False, default=str), flush=True)
+
+
+def compact_tool_content(content):
+    """Shrink a tool result: images are dropped and long text is truncated."""
+    if isinstance(content, str):
+        return content if len(content) <= MAX_RESULT_PREVIEW_CHARS else (
+            content[:MAX_RESULT_PREVIEW_CHARS] + "…")
+    if isinstance(content, list):
+        return [compact_tool_item(item) for item in content]
+    return content
+
+
+def compact_tool_item(item):
+    if not isinstance(item, dict):
+        return compact_tool_content(item)
+    if item.get("type") == "image":
+        return {"type": "image", "omitted": True}
+    if isinstance(item.get("text"), str):
+        return {**item, "text": compact_tool_content(item["text"])}
+    return item
 
 
 def serialize_block(block) -> dict:
@@ -38,7 +76,19 @@ def serialize_block(block) -> dict:
         item["type"] = "tool_use"
     elif isinstance(block, ToolResultBlock):
         item["type"] = "tool_result"
+        item["content"] = compact_tool_content(item.get("content"))
     return item
+
+
+def stream_ended_message(error: BaseException | None) -> str:
+    message = "Claude event stream ended before a result"
+    return f"{message}: {error}" if error else message
+
+
+async def single_message(content: list) -> AsyncIterator[dict]:
+    """Wrap content blocks (text and images) as one streamed user message."""
+    yield {"type": "user", "message": {"role": "user", "content": content},
+           "parent_tool_use_id": None}
 
 
 def serialize(message) -> dict | None:
@@ -75,6 +125,7 @@ def serialize(message) -> dict | None:
                 "total_cost_usd": message.total_cost_usd}
     if isinstance(message, SystemMessage):
         return {"type": "system", "session_id": message.data.get("session_id"),
+                "subtype": message.subtype, "model": message.data.get("model"),
                 "slash_commands": message.data.get("slash_commands", []),
                 "terminal_slash_commands": message.data.get("terminal_slash_commands", [])}
     return None
@@ -131,7 +182,7 @@ async def run(args) -> None:
 
     options = ClaudeAgentOptions(
         tools={"type": "preset", "preset": "claude_code"},
-        system_prompt={"type": "preset", "preset": "claude_code"},
+        system_prompt={"type": "preset", "preset": "claude_code", "append": PARALLEL_WORK_GUIDANCE},
         setting_sources=["user", "project", "local"],
         skills="all",
         mcp_servers=mcp_servers,
@@ -145,17 +196,58 @@ async def run(args) -> None:
         max_budget_usd=args.max_budget_usd,
         cwd=args.cwd,
         include_partial_messages=True,
+        max_buffer_size=MAX_SDK_MESSAGE_BYTES,
+        # Lets the user switch to bypassPermissions mid-session from the
+        # interface; it does not enable that mode by itself.
+        extra_args={"allow-dangerously-skip-permissions": None},
     )
     # The read-only presentation tools and Skill are deliberately pre-approved.
     # The SDK's advisory about that choice belongs in diagnostics, not the chat.
     warnings.filterwarnings("ignore", category=CanUseToolShadowedWarning)
     async with ClaudeSDKClient(options=options) as client:
         server_info = await client.get_server_info() if hasattr(client, "get_server_info") else None
-        emit({"type": "command_catalog", "commands": (server_info or {}).get("commands", [])})
+        emit({"type": "command_catalog", "commands": (server_info or {}).get("commands", []),
+              "models": (server_info or {}).get("models", [])})
+
+        loop = asyncio.get_running_loop()
+        incoming: asyncio.Queue[str | None] = asyncio.Queue()
+
+        def pump_stdin() -> None:
+            # A daemon thread, not asyncio.to_thread: a blocked readline in the
+            # default executor delays interpreter shutdown by up to 300 seconds.
+            try:
+                while line := sys.stdin.readline():
+                    loop.call_soon_threadsafe(incoming.put_nowait, line)
+            except (OSError, ValueError, RuntimeError):
+                pass
+            finally:
+                try:
+                    loop.call_soon_threadsafe(incoming.put_nowait, None)
+                except RuntimeError:
+                    pass  # The event loop is already closed.
+
+        threading.Thread(target=pump_stdin, name="stdin-reader", daemon=True).start()
+
+        control_tasks: set[asyncio.Task] = set()
+
+        async def live_control(request: dict) -> None:
+            kind = request["type"]
+            try:
+                if kind == "interrupt":
+                    await client.interrupt()
+                elif kind == "set_model":
+                    await client.set_model(request.get("model") or None)
+                else:
+                    mode = request.get("mode")
+                    await client.set_permission_mode("default" if mode == "manual" else mode)
+            except Exception as error:
+                emit({"type": "control_error", "request": kind, "error": str(error)})
+            else:
+                emit({"type": "control_done", "request": kind})
 
         async def read_input() -> None:
             nonlocal input_closed
-            while line := await asyncio.to_thread(sys.stdin.readline):
+            while (line := await incoming.get()) is not None:
                 try:
                     request = json.loads(line)
                 except ValueError:
@@ -173,6 +265,11 @@ async def run(args) -> None:
                     except Exception as error:
                         emit({"type": "task_error", "task_id": request.get("task_id"),
                               "error": str(error)})
+                elif request.get("type") in {"interrupt", "set_model", "set_permission_mode"}:
+                    # Live controls run alongside the turn instead of waiting for it.
+                    task = asyncio.create_task(live_control(request))
+                    control_tasks.add(task)
+                    task.add_done_callback(control_tasks.discard)
                 elif request.get("type") == "keep_awake":
                     keep_awake.set_enabled(bool(request.get("enabled")))
                 elif request.get("type") == "terminal_run":
@@ -214,27 +311,30 @@ async def run(args) -> None:
                     waiter.set_result(None)
             await requests.put(None)
 
-        results: asyncio.Queue[int] = asyncio.Queue()
-        result_serial = 0
+        stream_failure: list[BaseException | None] = []
 
         async def receive_all() -> None:
-            nonlocal turn_active, result_serial
-            async for message in client.receive_messages():
-                event = serialize(message)
-                if event is not None:
-                    emit(event)
-                if isinstance(message, (TaskStartedMessage, TaskProgressMessage)):
-                    active_tasks.add(message.task_id)
-                elif isinstance(message, TaskNotificationMessage):
-                    active_tasks.discard(message.task_id)
-                elif isinstance(message, TaskUpdatedMessage) and event and event.get("status") in {
-                        "completed", "success", "failed", "stopped", "killed"}:
-                    active_tasks.discard(message.task_id)
-                if isinstance(message, ResultMessage):
-                    turn_active = False
-                    result_serial += 1
-                    await results.put(result_serial)
-                update_power()
+            nonlocal turn_active
+            try:
+                async for message in client.receive_messages():
+                    event = serialize(message)
+                    if event is not None:
+                        emit(event)
+                    if isinstance(message, (TaskStartedMessage, TaskProgressMessage)):
+                        active_tasks.add(message.task_id)
+                    elif isinstance(message, TaskNotificationMessage):
+                        active_tasks.discard(message.task_id)
+                    elif isinstance(message, TaskUpdatedMessage) and event and event.get("status") in {
+                            "completed", "success", "failed", "stopped", "killed"}:
+                        active_tasks.discard(message.task_id)
+                    if isinstance(message, ResultMessage):
+                        turn_active = False
+                    update_power()
+            except Exception as error:
+                stream_failure.append(error)
+            else:
+                stream_failure.append(None)
+            await requests.put(None)  # Without its event stream the worker is done.
 
         input_task = asyncio.create_task(read_input())
         stream_task = None
@@ -249,13 +349,16 @@ async def run(args) -> None:
                 else:
                     try:
                         prompt = request["message"]["content"]
+                        if not isinstance(prompt, (str, list)):
+                            raise TypeError
                     except (KeyError, TypeError):
                         emit({"type": "result", "result": "Invalid message.", "is_error": True})
                         continue
                 turn_active = True
                 update_power()
-                expected_after = result_serial
-                await client.query(prompt)
+                # Sent at once, even mid-turn: Claude reads a message that arrives
+                # while it works at its next step, or starts a new turn with it.
+                await client.query(prompt if isinstance(prompt, str) else single_message(prompt))
                 if stream_task is None and hasattr(client, "receive_messages"):
                     stream_task = asyncio.create_task(receive_all())
                 if stream_task is None:
@@ -273,24 +376,9 @@ async def run(args) -> None:
                         if isinstance(message, ResultMessage):
                             turn_active = False
                         update_power()
-                else:
-                    while True:
-                        if result_serial > expected_after:
-                            break
-                        if stream_task.done():
-                            error = stream_task.exception()
-                            raise RuntimeError("Claude event stream ended before a result") from error
-                        result_task = asyncio.create_task(results.get())
-                        done, _ = await asyncio.wait({result_task, stream_task},
-                                                     return_when=asyncio.FIRST_COMPLETED)
-                        if stream_task in done and result_task not in done:
-                            result_task.cancel()
-                            if result_serial > expected_after:
-                                break
-                            error = stream_task.exception()
-                            raise RuntimeError("Claude event stream ended before a result") from error
-                        if result_task.result() > expected_after:
-                            break
+            if stream_failure and (stream_failure[0] is not None or turn_active):
+                error = stream_failure[0]
+                raise RuntimeError(stream_ended_message(error)) from error
         finally:
             keep_awake.close()
             await terminal.close()

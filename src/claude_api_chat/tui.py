@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from collections import deque
 import argparse
+import base64
+from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import os
@@ -28,6 +30,7 @@ from textual.theme import Theme
 from textual.widgets import Button, DataTable, Header, Input, Label, Link, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 from textual.widgets._markdown import MarkdownFence
+from platformdirs import user_data_path
 from rich.text import Text
 
 from claude_agent_sdk import (fork_session, get_session_info, list_sessions,
@@ -38,6 +41,77 @@ from .auth import BILLING_URL
 from .workspace_views import (FINISHED_TASK_STATES, FilePanel, TaskPanel, WorkspaceSidebar,
                               load_saved_tasks, save_task_cache, task_kind)
 from .integration_views import McpPanel, SkillsPanel, TerminalPanel
+
+
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+               ".gif": "image/gif", ".webp": "image/webp"}
+# The API accepts images up to 5 MB once base64-encoded (4/3 of the file size).
+MAX_IMAGE_BYTES = 3_750_000
+IMAGE_PLACEHOLDER = re.compile(r"\[Image #(\d+)\]")
+IMAGE_DIR = user_data_path("claude-credits-cli") / "images"
+EFFORT_HELP = {"low": "Fastest answers, minimal thinking", "medium": "Balanced speed and depth",
+               "high": "Deep reasoning", "xhigh": "Extended reasoning depth",
+               "max": "Maximum reasoning, slowest"}
+VALUE_COMMANDS = ("/model", "/effort", "/mode")
+
+
+@dataclass
+class BackgroundRun:
+    """A Claude process that keeps working while another session is shown."""
+
+    process: subprocess.Popen
+    session_id: str | None
+    title: str
+    cwd: Path
+    model: str | None
+    effort: str | None
+    permission_mode: str
+    busy: bool
+    started_at: float
+    previous_process_total: float | None
+    has_results: bool
+    resumed: bool
+    tasks: dict
+    active_model: str | None
+    queued: list = field(default_factory=list)
+
+
+def apply_task_event(tasks: dict, event: dict) -> bool:
+    """Record a background task or agent event; return whether one changed."""
+    task_id = event.get("task_id")
+    if not task_id:
+        return False
+    kind = event.get("type")
+    task = tasks.setdefault(task_id, {"task_id": task_id})
+    now = time.time()
+    if kind == "task_started":
+        task["started_at"] = now
+        task.pop("finished_at", None)
+        task["status"] = "running"
+    else:
+        task.setdefault("started_at", now)
+    task.update({key: value for key, value in event.items()
+                 if key not in {"type", "task_id", "patch"} and value is not None})
+    task.update(event.get("patch") or {})
+    task["updated_at"] = now
+    if kind == "task_notification":
+        task["status"] = event.get("status", "completed")
+    if task.get("status") in FINISHED_TASK_STATES:
+        task.setdefault("finished_at", now)
+    return True
+
+
+def turn_cost(previous_total: float | None, cost: float, resumed: bool) -> float | None:
+    """Cost of the latest turn from the process's cumulative total."""
+    if previous_total is None:
+        # A resumed session without recorded costs has no reliable baseline.
+        return None if resumed else cost
+    return cost - previous_total if cost >= previous_total else None
+
+
+def process_alive(process) -> bool:
+    poll = getattr(process, "poll", None)
+    return poll is not None and poll() is None
 
 
 def shell_command(code: str) -> str:
@@ -108,6 +182,58 @@ def local_link_path(href: str, cwd: Path) -> Path | None:
     return candidate.resolve() if candidate.is_file() else None
 
 
+def pasted_image_paths(text: str) -> list[Path]:
+    """Return image files when a paste consists only of their paths.
+
+    Terminals paste dropped files as shell-escaped or quoted paths, sometimes
+    as file:// URLs. Any other text is left to the normal paste.
+    """
+    text = text.strip()
+    if not text or "\n" in text or len(text) > 4096:
+        return []
+    try:
+        tokens = shlex.split(text, posix=os.name != "nt")
+    except ValueError:
+        return []
+    paths = []
+    for token in tokens:
+        token = token.strip("'\"")
+        if token.startswith("file://"):
+            token = unquote(urlsplit(token).path)
+            if os.name == "nt" and re.match(r"^/[A-Za-z]:", token):
+                token = token[1:]  # file:///C:/… names a drive path.
+        path = Path(token).expanduser()
+        if path.suffix.lower() not in IMAGE_TYPES or not path.is_file():
+            return []
+        paths.append(path.resolve())
+    return paths
+
+
+def image_block(path: Path) -> dict:
+    """Read an image as an API content block, shrinking it on macOS if needed."""
+    data = path.read_bytes()
+    media_type = IMAGE_TYPES[path.suffix.lower()]
+    if len(data) > MAX_IMAGE_BYTES and shutil.which("sips"):
+        smaller = IMAGE_DIR / f"{uuid4().hex}.jpg"
+        IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            for size in (2048, 1568, 1024):
+                subprocess.run(["sips", "-Z", str(size), "-s", "format", "jpeg", str(path),
+                                "--out", str(smaller)], check=True, timeout=30,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                data, media_type = smaller.read_bytes(), "image/jpeg"
+                if len(data) <= MAX_IMAGE_BYTES:
+                    break
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            smaller.unlink(missing_ok=True)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError(f"{path.name} is larger than {MAX_IMAGE_BYTES // 1_000_000} MB")
+    return {"type": "image", "source": {"type": "base64", "media_type": media_type,
+                                        "data": base64.b64encode(data).decode("ascii")}}
+
+
 class Composer(TextArea):
     """Enter sends; Shift+Enter (or Ctrl+O) inserts a newline."""
 
@@ -125,18 +251,32 @@ class Composer(TextArea):
     class Next(Message):
         pass
 
-    def _on_key(self, event: events.Key) -> None:
-        if event.key == "enter" and self.text.strip() in ("/menu", "/help"):
-            self.post_message(self.Submitted())
+    def _on_paste(self, event: events.Paste) -> None:
+        # Dropping a file on most terminals pastes its path: attach images.
+        paths = pasted_image_paths(event.text)
+        if paths:
+            for path in paths:
+                self.app.attach_image(path)
             event.prevent_default()
             event.stop()
-        elif self.app.slash_visible and event.key in ("up", "down", "tab", "enter", "escape"):
+
+    def action_paste(self) -> None:
+        # Ctrl+V: the terminal itself cannot paste a clipboard image as text.
+        if not self.app.paste_clipboard_image():
+            super().action_paste()
+
+    def _on_key(self, event: events.Key) -> None:
+        if self.app.slash_visible and event.key in ("up", "down", "tab", "enter", "escape"):
             if event.key == "up":
                 self.app.move_slash(-1)
             elif event.key == "down":
                 self.app.move_slash(1)
             elif event.key == "escape":
                 self.app.hide_slash()
+            elif event.key == "enter" and self.app.highlighted_slash() == self.text.strip():
+                # Fully typed already: nothing to complete, so send it.
+                self.app.hide_slash()
+                self.post_message(self.Submitted())
             else:
                 self.app.choose_slash()
             event.prevent_default()
@@ -296,6 +436,7 @@ class ActionHub(ModalScreen[str | None]):
         ("untag", "Session · Remove tag", "Clear the current session's label"),
         ("copy-id", "Session · Copy ID", "Copy the current session identifier"),
         ("new", "Session · Start new", "Start a new conversation in this directory"),
+        ("new-elsewhere", "Session · New in another project", "Choose the directory Claude works in"),
         ("slash", "Commands · Browse all", "Browse Claude and local slash commands"),
         ("tasks", "Tasks · Background work", "Inspect running tasks and agents"),
         ("files", "Files · Project explorer", "Browse local files and preview source code"),
@@ -304,7 +445,8 @@ class ActionHub(ModalScreen[str | None]):
         ("terminal", "Terminal · Run commands", "Run setup commands inside this project"),
         ("refresh-commands", "Commands · Refresh", "Reload commands for this project"),
         ("cost", "Usage · Cost and balance", "Show tracked spending and balance estimate"),
-        ("model", "Settings · Model", "Set the model with /model"),
+        ("model", "Settings · Model", "Choose the Claude model"),
+        ("effort", "Settings · Reasoning effort", "Choose how deeply Claude thinks"),
         ("mode", "Settings · Permissions", "Choose manual approval or allow-all mode"),
         ("awake", "Settings · Keep awake", "Toggle idle-sleep prevention during active work"),
         ("cwd", "Settings · Working directory", "Change the project with /cwd"),
@@ -464,6 +606,7 @@ class SessionPicker(ModalScreen[str | None]):
         table.clear()
         self.sessions = []
         source = self.project_sessions if self.scope == "project" else self.all_sessions
+        working = self.app.working_session_ids() if hasattr(self.app, "working_session_ids") else set()
         for session in source:
             cwd = session.cwd or "?"
             if self.scope == "worktrees" and not self.is_worktree(cwd):
@@ -480,8 +623,11 @@ class SessionPicker(ModalScreen[str | None]):
             if query.casefold() in searchable.casefold():
                 self.sessions.append(session)
                 date = datetime.fromtimestamp(session.last_modified / 1000).strftime("%d %b %H:%M")
+                if session.session_id in working:
+                    title = "▶ working · " + title
                 visible_title = title if len(title) < self.title_width else title[:self.title_width - 2] + "…"
-                title_cell = Text(visible_title, style="bold" if custom_title else "")
+                title_cell = Text(visible_title, style="bold #e0b875" if session.session_id in working
+                                  else "bold" if custom_title else "")
                 location_cell = Text(("◆ " if self.is_worktree(cwd) else "• ") +
                                      middle_ellipsis(location, self.location_width - 3),
                                      style="#d9a28c" if self.is_worktree(cwd) else "#b6aea7")
@@ -635,19 +781,23 @@ class ApprovalScreen(ModalScreen[str]):
     #approval { width: 80%; max-width: 100; height: auto; max-height: 24; border: round #d4a66a;
                 background: #242320; padding: 1 2; }
     #approval-detail { height: auto; max-height: 12; overflow-y: auto; }
+    .approval-context, .question-context { color: #d9a28c; text-style: bold; }
     #approval-hint { height: 2; color: #a99e96; margin-top: 1; }
     #approval-buttons { height: 1; margin-top: 1; }
     #approval-buttons Button { width: auto; min-width: 14; height: 1; margin-right: 1; }
     #approval-buttons Button:focus { background: #704b3e; color: #fff4eb; text-style: bold; }
     """
 
-    def __init__(self, tool: str, tool_input: dict) -> None:
+    def __init__(self, tool: str, tool_input: dict, context: str = "") -> None:
         super().__init__()
         self.tool = tool
         self.tool_input = tool_input
+        self.context = context
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="approval"):
+            if self.context:
+                yield Label(self.context, classes="approval-context")
             yield Label(f"Allow Claude to use {self.tool}?")
             yield Static(json.dumps(self.tool_input, ensure_ascii=False, indent=2), id="approval-detail")
             yield Static("Always allow remembers this tool for this project.\n"
@@ -725,6 +875,54 @@ class ModePicker(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class ChoicePicker(ModalScreen[str | None]):
+    """Pick one value from a short list, such as a model or an effort level."""
+
+    CSS = """
+    ChoicePicker { align: center middle; background: #10100fcc; }
+    #choice-card { width: 84%; max-width: 112; height: auto; max-height: 80%;
+                   border: round #d97757; background: #242320; padding: 1 2; }
+    #choice-title { height: 1; color: #f4eee8; text-style: bold; }
+    #choice-subtitle { height: auto; color: #a99e96; }
+    #choice-list { height: auto; max-height: 16; margin-top: 1; background: #242320; }
+    #choice-list > .option-list--option-highlighted {
+        background: #704b3e; color: #fff4eb; text-style: bold;
+    }
+    #choice-footer { height: 1; color: #a99e96; }
+    """
+
+    def __init__(self, title: str, subtitle: str,
+                 choices: list[tuple[str, str, str]], current: str | None) -> None:
+        super().__init__()
+        self.picker_title = title
+        self.subtitle = subtitle
+        self.choices = choices
+        self.current = current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="choice-card"):
+            yield Label(self.picker_title, id="choice-title")
+            yield Static(self.subtitle, id="choice-subtitle")
+            yield OptionList(id="choice-list")
+            yield Static("↑↓ select  ·  Enter apply  ·  Esc close", id="choice-footer")
+
+    def on_mount(self) -> None:
+        options = self.query_one("#choice-list", OptionList)
+        width = max((len(title) for _, title, _ in self.choices), default=10) + 2
+        for value, title, description in self.choices:
+            marker = "●" if value == self.current else " "
+            options.add_option(Option(f"{marker} {title:<{width}} {description}"))
+        options.highlighted = next((index for index, item in enumerate(self.choices)
+                                    if item[0] == self.current), 0)
+        options.focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self.choices[event.option_index][0])
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
+
+
 class QuestionScreen(ModalScreen[str | None]):
     CSS = """
     QuestionScreen { align: center middle; background: #10100fcc; }
@@ -733,12 +931,15 @@ class QuestionScreen(ModalScreen[str | None]):
     #question-options { height: auto; max-height: 14; overflow-y: auto; }
     """
 
-    def __init__(self, question: dict) -> None:
+    def __init__(self, question: dict, context: str = "") -> None:
         super().__init__()
         self.question = question
+        self.context = context
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="question-card"):
+            if self.context:
+                yield Label(self.context, classes="question-context")
             yield Label(self.question.get("question", "Question from Claude"))
             options = self.question.get("options", [])
             lines = [f"{index}. {option.get('label', '')} — {option.get('description', '')}"
@@ -801,8 +1002,10 @@ class ClaudeChatApp(App):
     #tasks-switch { width: auto; min-width: 0; height: 1; padding: 0 1; margin-right: 1;
                     background: #34312e; color: #d9a28c; }
     #tasks-switch:hover, #tasks-switch:focus { background: #704b3e; color: #fff4eb; }
-    #model-status { width: auto; max-width: 42; height: 1; padding: 0 1;
-                    margin-right: 1; background: #302d2a; color: #d6cbc3; overflow: hidden; }
+    #model-switch, #effort-switch { width: auto; min-width: 0; max-width: 36; height: 1;
+                    padding: 0 1; margin-right: 1; background: #34312e; color: #d6cbc3; }
+    #model-switch:hover, #model-switch:focus, #effort-switch:hover, #effort-switch:focus {
+        background: #704b3e; color: #fff4eb; }
     #billing-status { width: auto; height: 1; }
     #main-body { height: 1fr; }
     #conversation { width: 1fr; height: 1fr; scrollbar-size: 1 1; padding: 1 2; align: center top; }
@@ -841,8 +1044,10 @@ class ClaudeChatApp(App):
     .billing-note Link { width: auto; height: auto; }
     #composer-row { height: 5; border: round #6c4b3f; background: #242320; align: left middle; }
     #composer-row:focus-within { border: round #d97757; }
+    #composer-row { border-title-color: #a99e96; border-title-align: left; }
     #composer { width: 1fr; height: 100%; border: none; background: #242320; }
     #send { width: 12; height: 3; margin: 0 1; }
+    #queue { display: none; width: 9; height: 3; margin: 0 0 0 1; }
     #commands { width: 18; height: 3; margin: 0; }
     #hint { height: 1; padding: 0 1; background: #242320; color: #a99e96; }
     """
@@ -851,6 +1056,7 @@ class ClaudeChatApp(App):
         Binding("ctrl+c", "cancel", "Interrupt", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("ctrl+k", "command_menu", "Commands", priority=True),
+        Binding("ctrl+t", "queue", "Queue prompt", show=False, priority=True),
         Binding("f2", "sessions", "Sessions"),
         Binding("f3", "tasks", "Tasks"),
         Binding("f4", "files", "Files"),
@@ -906,6 +1112,21 @@ class ClaudeChatApp(App):
         self.terminal_selected: str | None = None
         self.last_session_id: str | None = None
         self.mcp_servers: list[dict] = []
+        self.model_catalog: list[dict] = core.load_model_catalog()
+        # Model reported by the running Claude process; the ground truth.
+        self.active_model: str | None = None
+        # Settings changed during a response apply once that response ends.
+        self.restart_after_turn = False
+        # Sessions that keep working while another conversation is shown.
+        self.background_runs: list[BackgroundRun] = []
+        self.quit_requested_at = 0.0
+        # Images referenced in the prompt as [Image #N].
+        self.attachments: dict[int, Path] = {}
+        # Prompts to send once the current response ends: (text, content, note).
+        self.queued_prompts: list[tuple[str, str | list, str]] = []
+        # A prompt was sent mid-response and Claude has not answered it yet.
+        self.injection_pending = False
+        self.interrupt_requested_at: float | None = None
 
     COMMAND_HELP = {
         "/help": "Open the actions window", "/sessions": "Browse sessions across projects and worktrees",
@@ -940,13 +1161,16 @@ class ClaudeChatApp(App):
         "/doctor": "Check Claude installation",
     }
     DEFAULT_HINT = "Select text: auto-copy · Alt+C/F8: copy · Ctrl+Shift+A: select all · /menu: actions · Ctrl+C: interrupt"
+    BUSY_HINT = ("Claude is working · Enter: send now (read at its next step) · Ctrl+T: queue for after"
+                 " · settings and sessions stay available · Ctrl+C: interrupt")
 
     def compose(self) -> ComposeResult:
         yield Header()
         with Horizontal(id="status-row"):
             yield Static(id="status")
             yield Button("Tasks: 0 · Agents: 0", id="tasks-switch")
-            yield Static("Model: default · Effort: default", id="model-status")
+            yield Button("Model ▾", id="model-switch")
+            yield Button("Effort ▾", id="effort-switch")
             yield Button("manual ▾", id="mode-switch")
             yield Link("Actual balance: Console ↗", url=BILLING_URL, id="billing-status")
         with Horizontal(id="main-body"):
@@ -959,6 +1183,7 @@ class ClaudeChatApp(App):
             yield Composer(placeholder="Message Claude · Enter send · Shift+Enter newline",
                            id="composer", soft_wrap=True)
             yield Button("Menu · /menu", id="commands")
+            yield Button("Queue", id="queue", tooltip="Send after the current response (Ctrl+T)")
             yield Button("Send", id="send", variant="primary")
         yield Static(self.DEFAULT_HINT, id="hint")
 
@@ -977,8 +1202,8 @@ class ClaudeChatApp(App):
                 self.start_process(self._generation)
 
     def show_start_note(self) -> None:
-        self.add_note("Ready to chat. Type /menu (or press Ctrl+K) to open the action menu."
-                      " Previous shell commands remain in your terminal.")
+        self.add_note(f"Ready to chat · Claude works in {self.state.cwd}. Type /menu (or press Ctrl+K)"
+                      " to open the action menu. Drop an image file or press Ctrl+V to attach images.")
         if self.starting_balance is None:
             self.add_billing_note("Use /balance USD for a local estimate")
 
@@ -1015,20 +1240,47 @@ class ClaudeChatApp(App):
             location = f"{project} › {cwd.name}"
         else:
             location = cwd.name or str(cwd)
+            if self.size.width >= 160:
+                location = middle_ellipsis(core.display_path(cwd), 56)
         balance = (f"estimated balance ${self.starting_balance - self.tool_spend:.4f}"
                    if self.starting_balance is not None else "")
+        working = sum(run.busy for run in self.background_runs)
+        background = f"  ·  ▶ {working} working in background" if working else ""
         if self.size.width < 120:
-            status = f"{cwd.name[:28]}  ·  session {session}  ·  ${self.tool_spend:.4f} spent"
+            status = (f"📁 {middle_ellipsis(cwd.name or str(cwd), 24)}  ·  {session}  ·  "
+                      f"${self.tool_spend:.4f}" + (f"  ·  ▶ {working} bg" if working else ""))
         else:
-            status = (f"{location}  ·  session {session}  ·  spent here ${self.tool_spend:.4f}"
-                      + (f"  ·  {balance}" if balance else ""))
-        self.query_one("#status", Static).update(
-            status)
+            status = (f"📁 {location}  ·  session {session}  ·  spent here ${self.tool_spend:.4f}"
+                      + (f"  ·  {balance}" if balance else "") + background)
+        # The project stays visible where the prompt is typed, even when narrow.
+        self.query_one("#composer-row", Horizontal).border_title = (
+            "📁 " + middle_ellipsis(core.display_path(cwd), max(20, self.size.width - 12)))
+        status_widget = self.query_one("#status", Static)
+        status_widget.update(status)
+        status_widget.tooltip = (f"Claude works in: {cwd}\nSession: {self.state.session_id or 'new'}"
+                                 + (f"\n{working} other session(s) working in the background"
+                                    if working else ""))
         self.query_one("#mode-switch", Button).label = f"{self.state.permission_mode} ▾"
-        model_status = self.query_one("#model-status", Static)
-        model_status.update(f"Model: {self.state.model or 'default'} · Effort: {self.state.effort or 'default'}")
-        model_status.tooltip = (f"Model: {self.state.model or 'default'}\n"
-                                f"Reasoning effort: {self.state.effort or 'default'}")
+        model = core.model_label(self.state.model, self.model_catalog, self.active_model)
+        effort = core.effort_label(self.state.effort)
+        wide = self.size.width >= 150
+        model_switch = self.query_one("#model-switch", Button)
+        # Narrow terminals keep every control visible by dropping the prefixes.
+        model_switch.label = (f"Model: {model} ▾" if wide else
+                              f"{model.removesuffix(' (default)')} ▾")
+        model_switch.tooltip = f"Model: {model}\nClick or type /model to change"
+        effort_switch = self.query_one("#effort-switch", Button)
+        effort_switch.label = (f"Effort: {effort} ▾" if wide else
+                               f"effort {effort.removesuffix(' (default)')} ▾")
+        effort_switch.tooltip = f"Reasoning effort: {effort}\nClick or type /effort to change"
+        self.query_one("#billing-status", Link).text = (
+            "Actual balance: Console ↗" if wide else "Console ↗")
+        self.query_one("#send", Button).label = "Send now" if self.busy else "Send"
+        self.query_one("#queue", Button).display = self.busy
+        queued = len(self.queued_prompts)
+        self.query_one("#queue", Button).label = f"Queue {queued}" if queued else "Queue"
+        if not self.slash_visible:
+            self.query_one("#hint", Static).update(self.idle_hint())
         active_tasks = [task for task in self.background_tasks.values()
                         if task.get("status") not in FINISHED_TASK_STATES]
         task_count = sum(task_kind(task) == "Task" for task in active_tasks)
@@ -1066,10 +1318,11 @@ class ClaudeChatApp(App):
         row.mount(Link("Console ↗", url=BILLING_URL))
         self.scroll_if_following()
 
-    def add_message(self, role: str, value: str) -> Markdown:
+    def add_message(self, role: str, value: str, label: str | None = None) -> Markdown:
         area = self.query_one("#conversation", VerticalScroll)
         classes = "user" if role == "user" else "assistant"
-        area.mount(Static("You" if role == "user" else "Claude", classes=f"speaker {classes}-label"))
+        area.mount(Static(label or ("You" if role == "user" else "Claude"),
+                          classes=f"speaker {classes}-label"))
         widget = ChatMarkdown(value or " ", classes=f"message {classes}-message", open_links=False)
         area.mount(widget)
         self.scroll_if_following()
@@ -1111,14 +1364,18 @@ class ClaudeChatApp(App):
                 self.open_project_file(event.button.path)
             else:
                 self.notify("This file is not available yet.")
-        elif event.button.id == "send":
+        elif event.button.id in ("send", "queue"):
             self.screen.clear_selection()
-            self.action_send()
+            self.action_send(queue=event.button.id == "queue")
             self.query_one("#composer", Composer).focus()
         elif event.button.id == "commands":
             self.action_command_menu()
         elif event.button.id == "mode-switch":
             self.push_screen(ModePicker(self.state.permission_mode), self.set_permission_mode)
+        elif event.button.id == "model-switch":
+            self.choose_model()
+        elif event.button.id == "effort-switch":
+            self.choose_effort()
         elif event.button.id == "tasks-switch":
             self.action_tasks()
         elif event.button.id == "startup-resume-button" and self.last_session_id:
@@ -1137,9 +1394,6 @@ class ClaudeChatApp(App):
         composer.focus()
 
     def action_chosen(self, action: str | None) -> None:
-        if self.busy and action in ("new", "refresh-commands"):
-            self.notify("Wait for the response to finish or press Ctrl+C to interrupt.")
-            return
         if action is None:
             self.query_one("#composer", Composer).focus()
         elif action.startswith("sessions-"):
@@ -1170,6 +1424,10 @@ class ClaudeChatApp(App):
                 self.add_note("No active session yet.")
         elif action == "new":
             self.command("/new")
+        elif action == "new-elsewhere":
+            self.push_screen(TextPrompt("Project directory for the new session",
+                                        core.display_path(self.state.cwd)),
+                             lambda value: self.command(f"/cwd {value}") if value else None)
         elif action == "slash":
             self.action_slash_commands()
         elif action == "tasks":
@@ -1183,18 +1441,25 @@ class ClaudeChatApp(App):
         elif action == "terminal":
             self.open_terminal()
         elif action == "refresh-commands":
-            self.close_process()
-            self.reload_command_catalog()
-            self.add_note("Refreshing Claude commands for this project.")
+            if self.busy or self.has_running_work():
+                self.restart_worker("Refreshing Claude commands")
+            else:
+                self.close_process()
+                self.reload_command_catalog()
+                self.add_note("Refreshing Claude commands for this project.")
         elif action in ("cost", "copy"):
             self.command("/" + action)
         elif action == "mode":
             self.push_screen(ModePicker(self.state.permission_mode), self.set_permission_mode)
         elif action == "awake":
             self.command("/awake off" if self.state.keep_awake else "/awake on")
-        elif action in ("model", "cwd"):
+        elif action == "model":
+            self.choose_model()
+        elif action == "effort":
+            self.choose_effort()
+        elif action == "cwd":
             composer = self.query_one("#composer", Composer)
-            composer.load_text("/" + action + " ")
+            composer.load_text("/cwd ")
             composer.focus()
         elif action == "billing":
             self.open_url(BILLING_URL)
@@ -1211,21 +1476,92 @@ class ClaudeChatApp(App):
                           "/ commands · Tab controls · F2 sessions · Page Up/Down scroll · "
                           "Mouse selection copies automatically · Shift+arrows select prompt text · "
                           "Alt+C or F8 copies it · Ctrl+Shift+A selects all · "
-                          "Ctrl+C interrupt/quit · Ctrl+Q quit")
+                          "Drop an image file or Ctrl+V (macOS) attaches an image · "
+                          "While Claude works: Enter sends now, Ctrl+T queues for after · "
+                          "Ctrl+C interrupt (twice to force) or quit when idle · Ctrl+Q quit")
 
     def set_permission_mode(self, mode: str | None) -> None:
-        if mode is None:
-            return
-        if self.busy:
-            self.notify("Wait for the response to finish before changing permissions.")
-            return
-        if mode != self.state.permission_mode:
-            self.close_process()
-            self.state.permission_mode = mode
-            self.save_current_settings()
-            self.add_note(f"Permission mode: {mode} · applies from the next request")
-            self.update_status()
+        if mode is not None:
+            self.apply_setting("permission_mode", mode)
         self.query_one("#composer", Composer).focus()
+
+    def model_entry(self) -> dict:
+        return next((item for item in self.model_catalog
+                     if item.get("value") == (self.state.model or "default")), {})
+
+    def model_choices(self) -> list[tuple[str, str, str]]:
+        choices = [(item["value"], item.get("displayName") or core.pretty_model(item["value"]),
+                    " ".join(str(item.get("description") or "").split())[:90])
+                   for item in self.model_catalog]
+        current = self.state.model or "default"
+        if current not in {value for value, _, _ in choices}:
+            choices.append((current, core.model_label(current, self.model_catalog),
+                            "Currently selected custom model"))
+        return choices
+
+    def effort_choices(self) -> list[tuple[str, str, str]]:
+        levels = self.model_entry().get("supportedEffortLevels") or core.EFFORT_LEVELS
+        return [("default", f"Default ({core.default_effort()})", "Let Claude Code decide")] + [
+            (level, level, EFFORT_HELP.get(level, "")) for level in levels]
+
+    def choose_model(self) -> None:
+        choices = self.model_choices() + [
+            ("__custom__", "Other model ID…", "Type a full ID, such as claude-sonnet-4-5")]
+        in_use = core.model_label(self.state.model, self.model_catalog, self.active_model)
+        note = "" if self.command_catalog_ready else " · refreshing Claude's model list…"
+        self.push_screen(ChoicePicker("Model", f"In use: {in_use}{note}", choices,
+                                      self.state.model or "default"), self.model_chosen)
+
+    def model_chosen(self, value: str | None) -> None:
+        if value == "__custom__":
+            self.push_screen(TextPrompt("Model ID", self.state.model or ""),
+                             lambda model: self.model_chosen(model) if model else None)
+            return
+        if value is not None:
+            self.apply_setting("model", None if value == "default" else value)
+        self.query_one("#composer", Composer).focus()
+
+    def choose_effort(self) -> None:
+        model = core.model_label(self.state.model, self.model_catalog, self.active_model)
+        subtitle = f"In use: {core.effort_label(self.state.effort)} · model {model}"
+        if self.model_entry().get("supportsEffort") is False:
+            subtitle += " · this model ignores effort"
+        self.push_screen(ChoicePicker("Reasoning effort", subtitle, self.effort_choices(),
+                                      self.state.effort or "default"), self.effort_chosen)
+
+    def effort_chosen(self, value: str | None) -> None:
+        if value is not None:
+            self.apply_setting("effort", None if value == "default" else value)
+        self.query_one("#composer", Composer).focus()
+
+    def apply_setting(self, field: str, value: str | None) -> None:
+        """Change model, effort, or permissions without cutting off any work."""
+        if getattr(self.state, field) == value:
+            return
+        setattr(self.state, field, value)
+        if field == "model":
+            self.active_model = None
+        self.save_current_settings()
+        label = {"model": "Model", "effort": "Effort", "permission_mode": "Permission mode"}[field]
+        shown = (core.model_label(value, self.model_catalog) if field == "model" else
+                 core.effort_label(value) if field == "effort" else value)
+        live = ({"type": "set_model", "model": value} if field == "model" else
+                {"type": "set_permission_mode", "mode": value} if field == "permission_mode" else None)
+        if live is not None and self.worker_request(live):
+            # Claude Code switches these on the running session, even mid-response.
+            self.add_note(f"{label}: {shown} · applied now")
+        else:
+            self.restart_worker(f"{label}: {shown}")
+        self.update_status()
+
+    def restart_worker(self, reason: str) -> None:
+        """Reload Claude for a change, waiting for any work in progress to end."""
+        if self.busy or self.has_running_work():
+            self.restart_after_turn = True
+            self.add_note(f"{reason} · applies when the current work ends")
+        else:
+            self.close_process()
+            self.add_note(f"{reason} · applies from the next request")
 
     def save_current_settings(self) -> None:
         core.save_session_settings(self.state.session_id,
@@ -1326,10 +1662,6 @@ class ClaudeChatApp(App):
             self.query_one("#composer", Composer).focus()
             return
         action, name = choice
-        if self.busy and action not in {"refresh", "terminal"}:
-            self.notify("Wait for the current response before changing connectors.")
-            self.action_mcp()
-            return
         if action == "terminal":
             self.open_terminal()
         elif action == "add-url":
@@ -1357,9 +1689,6 @@ class ClaudeChatApp(App):
             self.mcp_capture([action, name])
 
     def mcp_capture(self, arguments: list[str]) -> None:
-        if self.busy and arguments[0] not in {"list", "get", "help"}:
-            self.notify("Wait for the current response before changing connectors.")
-            return
         from .mcp_config import capture, command as mcp_command
         try:
             if "--client-secret" in arguments:
@@ -1372,8 +1701,8 @@ class ClaudeChatApp(App):
                           "tool" if status == 0 else "cost")
             if status != 0:
                 self.notify((output or "MCP command failed.")[:240], severity="error")
-            if status == 0 and arguments[0] not in {"list", "get"}:
-                self.close_process()
+            if status == 0 and arguments[0] not in {"list", "get", "help"}:
+                self.restart_worker("Connector change")
         except (OSError, ValueError) as error:
             self.add_note(f"MCP: {error}", "cost")
         self.action_mcp()
@@ -1400,9 +1729,6 @@ class ClaudeChatApp(App):
                               "[--scope project].")
                 return
             if parts[0] == "install":
-                if self.busy:
-                    self.notify("Wait for the current response before installing a skill.")
-                    return
                 if len(parts) == 1:
                     self.push_screen(TextPrompt("Skill directory or Git repository URL"),
                                      lambda source: self.skills_install(source) if source else None)
@@ -1417,13 +1743,9 @@ class ClaudeChatApp(App):
                 if options["scope"] not in {"user", "project"}:
                     raise ValueError("Skill scope must be user or project.")
                 path = install(source, cwd=self.state.cwd, **options)
-                self.close_process()
-                self.add_note(f"Installed skill {path.name}. It loads with the next Claude connection.")
+                self.restart_worker(f"Installed skill {path.name}")
                 return
             if parts[0] == "remove":
-                if self.busy:
-                    self.notify("Wait for the current response before removing a skill.")
-                    return
                 if len(parts) == 1:
                     self.push_screen(TextPrompt("Installed skill name to remove"),
                                      lambda name: self.skills_command("remove " + shlex.quote(name))
@@ -1435,8 +1757,7 @@ class ClaudeChatApp(App):
                 if scope not in {"user", "project"}:
                     raise ValueError("Skill scope must be user or project.")
                 remove(parts[1], scope, self.state.cwd)
-                self.close_process()
-                self.add_note(f"Removed skill {parts[1]}. Restarting Claude on the next message.")
+                self.restart_worker(f"Removed skill {parts[1]}")
                 return
             raise ValueError("Usage: /skills [list|install SOURCE|remove NAME].")
         except (OSError, ValueError) as error:
@@ -1517,9 +1838,6 @@ class ClaudeChatApp(App):
                       ("Session tag updated." if value else "Session tag removed."))
 
     def show_sessions(self, scope: str = "all", purpose: str = "resume", query: str = "") -> None:
-        if self.busy and purpose != "inspect":
-            self.notify("Wait for the response to finish.")
-            return
         self.push_screen(SessionPicker(scope, purpose, query),
                          lambda session_id: self.session_action_chosen(session_id, purpose))
 
@@ -1538,22 +1856,20 @@ class ClaudeChatApp(App):
         if session is None:
             self.add_note("Session metadata is unavailable.")
             return
-        state = ("Responding" if self.busy else "Ready") if session_id == self.state.session_id else "Saved"
+        state = (("Responding" if self.busy else "Ready") if session_id == self.state.session_id else
+                 "Working in the background" if session_id in self.working_session_ids() else "Saved")
         self.push_screen(SessionDetails(session, state),
                          lambda action: self.session_details_chosen(action, session_id))
 
     def session_details_chosen(self, action: str | None, session_id: str) -> None:
         if action == "resume":
-            if self.busy:
-                self.notify("Wait for the response to finish.")
-                return
             self.open_session(session_id)
         elif action == "fork":
             self.fork_selected_session(session_id)
 
     def fork_selected_session(self, session_id: str) -> None:
-        if self.busy:
-            self.notify("Wait for the response to finish.")
+        if session_id in self.working_session_ids():
+            self.notify("Wait for this session's response to finish before forking it.")
             return
         session = get_session_info(session_id)
         if session is None:
@@ -1584,15 +1900,18 @@ class ClaudeChatApp(App):
         if event.text_area.id == "composer":
             self.refresh_slash()
 
-    def refresh_slash(self) -> None:
-        prompt = self.query_one("#composer", Composer).text
-        if self.slash_dismissed and prompt != self.slash_dismissed_text:
-            self.slash_dismissed = False
-        if not prompt.startswith("/") or " " in prompt or "\n" in prompt or self.slash_dismissed:
-            self.hide_slash()
-            if not prompt.startswith("/") or " " in prompt:
-                self.slash_dismissed = False
-            return
+    def slash_suggestions(self, prompt: str) -> list[tuple[str, str]]:
+        """Commands matching a partial command, or values for /model, /effort, /mode."""
+        command, space, value = prompt.partition(" ")
+        if space:
+            if command not in VALUE_COMMANDS or " " in value:
+                return []
+            choices = (self.model_choices() if command == "/model" else
+                       self.effort_choices() if command == "/effort" else
+                       [(mode, title, description) for mode, title, description in ModePicker.MODES])
+            return [(f"{command} {choice}", f"{title} · {description}" if description else title)
+                    for choice, title, description in choices
+                    if choice.casefold().startswith(value.casefold())]
         commands = set(self.COMMAND_HELP) | set(self.CLAUDE_HELP) | (self.sdk_commands - {"/artifacts"})
         matches = sorted(
             (command for command in commands
@@ -1601,31 +1920,45 @@ class ClaudeChatApp(App):
                                  1 if command in self.CLAUDE_HELP else 2,
                                  command.casefold()),
         )
-        menu = self.query_one("#slash-menu", OptionList)
-        menu.clear_options()
-        self.slash_matches = matches
+        suggestions = []
         for command in matches:
             description = (self.COMMAND_HELP.get(command) or self.sdk_descriptions.get(command)
                            or self.CLAUDE_HELP.get(command) or "Claude command")
             if command in self.terminal_commands and command not in self.COMMAND_HELP:
                 description = "Claude terminal command · may require Claude CLI"
-            menu.add_option(Option(f"{command:<20} {description[:95]}", id=command))
-        self.slash_visible = bool(matches)
+            suggestions.append((command, description))
+        return suggestions
+
+    def refresh_slash(self) -> None:
+        prompt = self.query_one("#composer", Composer).text
+        if self.slash_dismissed and prompt != self.slash_dismissed_text:
+            self.slash_dismissed = False
+        suggestions = ([] if self.slash_dismissed or "\n" in prompt or not prompt.startswith("/")
+                       else self.slash_suggestions(prompt))
+        menu = self.query_one("#slash-menu", OptionList)
+        menu.clear_options()
+        self.slash_matches = [text for text, _ in suggestions]
+        width = max(20, max((len(text) for text in self.slash_matches), default=0) + 1)
+        for text, description in suggestions:
+            menu.add_option(Option(f"{text:<{width}} {description[:95]}"))
+        self.slash_visible = bool(suggestions)
         self.query_one("#slash-wrap", Vertical).set_class(self.slash_visible, "visible")
-        if matches:
+        if suggestions:
             menu.highlighted = 0
-            status = (f"{len(matches)} commands · ↑↓ navigate · Page Up/Down scroll · Enter/Tab select"
+            kind = "values" if " " in prompt else "commands"
+            status = (f"{len(suggestions)} {kind} · ↑↓ navigate · Page Up/Down scroll · "
+                      "Enter/Tab insert into the prompt"
                       + (" · loading Claude commands…" if not self.command_catalog_ready else ""))
             self.query_one("#hint", Static).update(status)
         else:
-            self.query_one("#hint", Static).update(self.DEFAULT_HINT)
+            self.query_one("#hint", Static).update(self.idle_hint())
 
     def hide_slash(self) -> None:
         self.slash_visible = False
         self.slash_dismissed = True
         self.slash_dismissed_text = self.query_one("#composer", Composer).text
         self.query_one("#slash-wrap", Vertical).remove_class("visible")
-        self.query_one("#hint", Static).update(self.DEFAULT_HINT)
+        self.query_one("#hint", Static).update(self.idle_hint())
 
     def move_slash(self, offset: int) -> None:
         menu = self.query_one("#slash-menu", OptionList)
@@ -1640,15 +1973,32 @@ class ClaudeChatApp(App):
         if self.slash_visible:
             self.move_slash(-8)
 
+    def idle_hint(self) -> str:
+        if not self.busy:
+            return self.DEFAULT_HINT
+        queued = len(self.queued_prompts)
+        return self.BUSY_HINT + (f" · {queued} queued" if queued else "")
+
+    def highlighted_slash(self) -> str | None:
+        selected = self.query_one("#slash-menu", OptionList).highlighted
+        return self.slash_matches[selected] if selected is not None and \
+            0 <= selected < len(self.slash_matches) else None
+
     def choose_slash(self, index: int | None = None) -> None:
         menu = self.query_one("#slash-menu", OptionList)
         selected = menu.highlighted if index is None else index
         if selected is None or not 0 <= selected < len(self.slash_matches):
             return
-        command = self.slash_matches[selected]
+        choice = self.slash_matches[selected]
         self.hide_slash()
         composer = self.query_one("#composer", Composer)
-        composer.load_text(command + " ")
+        # Insert, never run: the user may still add arguments before sending.
+        text = choice if " " in choice else choice + " "
+        composer.load_text(text)
+        composer.move_cursor(composer.document.end)
+        if choice not in VALUE_COMMANDS:
+            # Keep the menu closed for this text; /model etc. go on to list values.
+            self.slash_dismissed_text = text
         composer.focus()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
@@ -1708,40 +2058,141 @@ class ClaudeChatApp(App):
         if value:
             self.copy_selected(value)
 
-    def action_send(self) -> None:
-        if self.busy:
-            self.notify("A response is in progress. Press Ctrl+C to interrupt.", severity="warning")
-            return
+    def action_send(self, queue: bool = False) -> None:
+        """Send the prompt; during a response, send it now or queue it for after."""
         composer = self.query_one("#composer", TextArea)
         prompt = composer.text.strip()
         if not prompt:
             return
+        if "\n" not in prompt and prompt.startswith("/") and not IMAGE_PLACEHOLDER.search(prompt):
+            content: str | list = prompt
+        else:
+            try:
+                content = self.prompt_content(prompt)
+            except (OSError, ValueError) as error:
+                self.add_note(f"Image not sent: {error}", "cost")
+                return
         if not self.prompt_history or self.prompt_history[-1] != prompt:
             self.prompt_history.append(prompt)
         self.history_index = None
         self.history_draft = ""
         composer.clear()
         self.hide_slash()
-        if "\n" not in prompt and prompt.startswith("/") and self.command(prompt):
+        # Local commands (sessions, settings, panels…) work even while Claude answers.
+        if isinstance(content, str) and "\n" not in prompt and prompt.startswith("/") \
+                and self.command(prompt):
             return
+        attached = ""
+        if isinstance(content, list):
+            attached = "🖼 Attached: " + ", ".join(
+                f"#{number} {self.attachments[number].name}" for number in self.referenced_images(prompt))
+        self.attachments.clear()
+        if self.busy and queue:
+            self.queued_prompts.append((prompt, content, attached))
+            self.add_note(f"⏳ Queued for after this response ({len(self.queued_prompts)}): "
+                          f"{' '.join(prompt.split())[:100]}")
+            self.update_status()
+            return
+        self.submit_prompt(prompt, content, attached)
+
+    def action_queue(self) -> None:
+        self.action_send(queue=True)
+
+    def submit_prompt(self, prompt: str, content: str | list, attached: str = "") -> None:
         self.clear_last_session_offer()
-        self.add_message("user", prompt)
-        self.current_reply = self.add_message("assistant", "⠋ Thinking…")
-        self.reply_text = ""
-        self._streamed = False
-        self._tools.clear()
-        self._started_at = time.monotonic()
-        self.busy = True
-        self._generation += 1
-        generation = self._generation
+        injected = self.busy
+        self.add_message("user", prompt, "You · sent while Claude works" if injected else "You")
+        if attached:
+            self.add_note(attached)
+        if injected:
+            # Claude Code reads it at its next step, or answers it in a follow-up turn.
+            self.current_reply = self.add_message("assistant", "⠋ Claude will read this at its next step…")
+            self.reply_text = ""
+            self._streamed = False
+            self.injection_pending = True
+        else:
+            self.current_reply = self.add_message("assistant", "⠋ Thinking…")
+            self.reply_text = ""
+            self._streamed = False
+            self._tools.clear()
+            self._started_at = time.monotonic()
+            self.busy = True
+            self._generation += 1
         if self.state.process is None or self.state.process.poll() is not None:
-            self.start_process(generation)
-        request = {"type": "user", "message": {"role": "user", "content": prompt}}
+            self.start_process(self._generation)
+        request = {"type": "user", "message": {"role": "user", "content": content}}
         try:
             self.state.process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
             self.state.process.stdin.flush()
         except (BrokenPipeError, OSError, AttributeError):
             self.finish_error("Claude stopped before receiving the message.")
+        self.update_status()
+
+    def send_next_queued(self) -> None:
+        if self.queued_prompts and not self.busy:
+            prompt, content, attached = self.queued_prompts.pop(0)
+            self.submit_prompt(prompt, content, attached)
+
+    def worker_request(self, request: dict) -> bool:
+        """Send a control message to the running Claude process, if any."""
+        process = self.state.process
+        if not process_alive(process):
+            return False
+        try:
+            process.stdin.write(json.dumps(request) + "\n")
+            process.stdin.flush()
+            return True
+        except (BrokenPipeError, OSError, AttributeError, ValueError):
+            return False
+
+    def referenced_images(self, prompt: str) -> list[int]:
+        numbers = []
+        for match in IMAGE_PLACEHOLDER.finditer(prompt):
+            number = int(match.group(1))
+            if number in self.attachments and number not in numbers:
+                numbers.append(number)
+        return numbers
+
+    def prompt_content(self, prompt: str) -> str | list:
+        """Plain text, or image blocks followed by the text that refers to them."""
+        numbers = self.referenced_images(prompt)
+        if not numbers:
+            return prompt
+        return [image_block(self.attachments[number]) for number in numbers] + [
+            {"type": "text", "text": prompt}]
+
+    def attach_image(self, path: Path) -> None:
+        number = max(self.attachments, default=0) + 1
+        self.attachments[number] = path
+        composer = self.query_one("#composer", Composer)
+        before = composer.get_text_range((0, 0), composer.cursor_location)
+        spacer = "" if not before or before[-1].isspace() else " "
+        composer.insert(f"{spacer}[Image #{number}] ")
+        composer.focus()
+        self.notify(f"Image #{number} attached: {path.name}")
+
+    def paste_clipboard_image(self) -> bool:
+        """Attach the clipboard image on macOS; return False to paste text instead."""
+        if not shutil.which("osascript"):
+            return False
+        try:
+            info = subprocess.run(["osascript", "-e", "clipboard info"], capture_output=True,
+                                  text=True, timeout=3).stdout
+            if "PNGf" not in info and "TIFF" not in info:
+                return False
+            IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+            target = IMAGE_DIR / f"clipboard-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:6]}.png"
+            script = ('set png to (the clipboard as «class PNGf»)\n'
+                      f'set target to open for access (POSIX file {json.dumps(str(target))}) '
+                      'with write permission\n'
+                      'write png to target\nclose access target')
+            subprocess.run(["osascript", "-e", script], check=True, capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if not target.is_file() or not target.stat().st_size:
+            return False
+        self.attach_image(target)
+        return True
 
     def start_process(self, generation: int) -> None:
         command = core.worker_command(self.state)
@@ -1778,6 +2229,9 @@ class ClaudeChatApp(App):
 
     def receive_event(self, process: subprocess.Popen, event: dict) -> None:
         if process is not self.state.process:
+            run = self.background_run(process)
+            if run is not None:
+                self.receive_background_event(run, event)
             return
         if event.get("session_id"):
             if self.state.session_id != event["session_id"]:
@@ -1795,6 +2249,9 @@ class ClaudeChatApp(App):
             self.receive_terminal_event(event)
         elif kind == "command_catalog":
             self.command_catalog_ready = True
+            if event.get("models"):
+                self.model_catalog = core.save_model_catalog(event["models"])
+                self.update_status()
             for item in event.get("commands", []):
                 if isinstance(item, str):
                     name, description = item, ""
@@ -1811,31 +2268,20 @@ class ClaudeChatApp(App):
         elif kind == "system":
             self.sdk_commands.update("/" + command.lstrip("/") for command in event.get("slash_commands", []))
             self.terminal_commands = {"/" + command.lstrip("/") for command in event.get("terminal_slash_commands", [])}
+            if event.get("model"):
+                self.active_model = event["model"]
+                self.update_status()
             self.refresh_slash()
         elif kind in {"task_started", "task_progress", "task_notification", "task_updated"}:
-            task_id = event.get("task_id")
-            if task_id:
-                task = self.background_tasks.setdefault(task_id, {"task_id": task_id})
-                now = time.time()
-                if kind == "task_started":
-                    task["started_at"] = now
-                    task.pop("finished_at", None)
-                    task["status"] = "running"
-                else:
-                    task.setdefault("started_at", now)
-                task.update({key: value for key, value in event.items()
-                             if key not in {"type", "task_id", "patch"} and value is not None})
-                task.update(event.get("patch") or {})
-                task["updated_at"] = now
-                if kind == "task_notification":
-                    task["status"] = event.get("status", "completed")
-                if task.get("status") in FINISHED_TASK_STATES:
-                    task.setdefault("finished_at", now)
+            if apply_task_event(self.background_tasks, event):
                 save_task_cache(self.state.session_id, self.background_tasks)
                 self.update_status()
                 self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
                 if isinstance(self.screen, TaskPanel) and self.screen.query("#task-list"):
                     self.screen.refresh_tasks()
+        elif kind == "control_error":
+            self.add_note(f"Could not apply {event.get('request', 'the change')} live: "
+                          f"{event.get('error', 'unknown error')}", "cost")
         elif kind == "task_error":
             self.add_note(f"Task {event.get('task_id', '?')}: {event.get('error', 'unknown error')}", "cost")
         elif kind == "mcp_error":
@@ -1918,21 +2364,31 @@ class ClaudeChatApp(App):
                     self.begin_autonomous_reply()
                 else:
                     return
-            if not self._streamed or event.get("is_error"):
+            interrupted = self.interrupt_requested_at is not None
+            self.interrupt_requested_at = None
+            # A message sent mid-response that Claude has not answered yet: the
+            # turn ended first, so Claude answers it in a follow-up turn.
+            unanswered = self.injection_pending and not self.reply_text and not interrupted
+            self.injection_pending = False
+            if unanswered:
+                self.current_reply.update("↳ Claude finished its current step first; "
+                                          "it answers this message next.")
+            elif interrupted and not self.reply_text:
+                self.current_reply.update("⏹ Interrupted.")
+            elif not self._streamed or event.get("is_error") and not interrupted:
                 text = event.get("result", "")
                 if text:
                     self.reply_text = text
                     self.current_reply.update(text)
             self.last_response = self.reply_text
-            if event.get("is_error"):
+            if interrupted:
+                self.add_note("Response interrupted · the session stays ready; "
+                              "background agents keep running.")
+            elif event.get("is_error"):
                 self.add_note("Claude error", "cost")
             cost = event.get("total_cost_usd")
             if isinstance(cost, (int, float)) and cost >= 0:
-                if self.previous_process_total is None:
-                    # A resumed session without recorded costs has no reliable baseline.
-                    delta = cost if not self.initial_session else None
-                else:
-                    delta = cost - self.previous_process_total if cost >= self.previous_process_total else None
+                delta = turn_cost(self.previous_process_total, cost, bool(self.initial_session))
                 self.previous_process_total = cost
                 self.current_process_has_results = True
                 if delta is not None:
@@ -1947,12 +2403,139 @@ class ClaudeChatApp(App):
                     self.add_note(f"◈ Claude total ${cost:.4f} · turn cost unavailable after resuming", "cost")
             self.add_note(f"{time.monotonic() - self._started_at:.1f}s  ·  session {self.state.session_id or '?'}")
             self.busy = False
+            if self.restart_after_turn and not self.has_running_work():
+                # Settings that need a fresh Claude process (effort, connectors…).
+                self.restart_after_turn = False
+                self.close_process()
             self.update_status()
             self.query_one("#composer", TextArea).focus()
+            if self.queued_prompts and not unanswered:
+                self.call_after_refresh(self.send_next_queued)
+
+    # Sessions running in the background -------------------------------------
+
+    def has_running_work(self) -> bool:
+        return (any(task.get("status") not in FINISHED_TASK_STATES
+                    for task in self.background_tasks.values())
+                or any(run.get("status") in {"starting", "running"}
+                       for run in self.terminal_runs.values()))
+
+    def session_title(self, session_id: str | None) -> str:
+        info = get_session_info(session_id) if session_id else None
+        title = info and (getattr(info, "custom_title", None) or info.summary)
+        return " ".join(title.split())[:60] if title else (
+            f"session {session_id[:8]}" if session_id else "new conversation")
+
+    def background_run(self, process) -> BackgroundRun | None:
+        return next((run for run in self.background_runs if run.process is process), None)
+
+    def working_session_ids(self) -> set[str]:
+        working = {run.session_id for run in self.background_runs if run.busy and run.session_id}
+        if self.busy and self.state.session_id:
+            working.add(self.state.session_id)
+        return working
+
+    def detach_current(self) -> None:
+        """Leave the shown session: keep it running if it is working, else stop it."""
+        process = self.state.process
+        if not process_alive(process) or not (self.busy or self.has_running_work()):
+            self.close_process()
+            return
+        self.save_current_settings()
+        run = BackgroundRun(
+            process=process, session_id=self.state.session_id,
+            title=self.session_title(self.state.session_id), cwd=self.state.cwd,
+            model=self.state.model, effort=self.state.effort,
+            permission_mode=self.state.permission_mode, busy=self.busy,
+            started_at=self._started_at, previous_process_total=self.previous_process_total,
+            has_results=self.current_process_has_results, resumed=bool(self.initial_session),
+            tasks=self.background_tasks, active_model=self.active_model,
+            queued=self.queued_prompts)
+        self.background_runs.append(run)
+        self.queued_prompts = []
+        self.injection_pending = False
+        self.interrupt_requested_at = None
+        self.state.process = None
+        self.busy = False
+        self.current_reply = None
+        self.restart_after_turn = False
+        self.active_model = None
+        self.background_tasks = {}
+        sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
+        sidebar.tasks = self.background_tasks
+        sidebar.refresh_tasks()
+        self.notify(f"“{run.title}” keeps working in the background. "
+                    "Reopen it from Sessions (F2) at any time.")
+
+    def receive_background_event(self, run: BackgroundRun, event: dict) -> None:
+        kind = event.get("type")
+        if event.get("session_id") and run.session_id != event["session_id"]:
+            if run.session_id is None:
+                core.save_session_settings(event["session_id"], permission_mode=run.permission_mode,
+                                           model=run.model, effort=run.effort)
+            run.session_id = event["session_id"]
+        if kind == "system" and event.get("model"):
+            run.active_model = event["model"]
+        elif kind == "permission_request":
+            context = f"Background session · {run.title}"
+            self.notify(f"“{run.title}” needs your answer.", severity="warning")
+            if event.get("tool") == "AskUserQuestion":
+                self.ask_questions(run.process, event, context=context)
+            else:
+                self.push_screen(ApprovalScreen(event.get("tool", "tool"), event.get("input") or {},
+                                                context=context),
+                                 lambda choice: self.answer_permission(
+                                     run.process, event["request_id"], choice != "deny",
+                                     always_tool=event.get("tool") if choice == "always" else None))
+        elif kind in {"task_started", "task_progress", "task_notification", "task_updated"}:
+            if apply_task_event(run.tasks, event):
+                save_task_cache(run.session_id, run.tasks)
+        elif kind in {"terminal_started", "terminal_output", "terminal_finished"}:
+            self.receive_terminal_event(event)
+        elif kind in {"stream_event", "assistant"} and not run.busy:
+            run.busy = True  # A follow-up turn after background work.
+            run.started_at = time.monotonic()
+        elif kind == "result" and (run.busy or event.get("result") and run.has_results):
+            run.busy = False
+            cost = event.get("total_cost_usd")
+            if isinstance(cost, (int, float)) and cost >= 0:
+                delta = turn_cost(run.previous_process_total, cost, run.resumed)
+                run.previous_process_total = cost
+                run.has_results = True
+                if delta is not None:
+                    self.tool_spend += delta
+            if event.get("is_error"):
+                self.notify(f"“{run.title}” stopped with an error. Open it to see details.",
+                            severity="error", timeout=10)
+            elif not run.queued:
+                self.notify(f"“{run.title}” finished in the background.", timeout=10)
+            if run.queued:
+                # Messages queued before leaving the session go out in order.
+                _, content, _ = run.queued.pop(0)
+                try:
+                    run.process.stdin.write(json.dumps({"type": "user", "message": {
+                        "role": "user", "content": content}}, ensure_ascii=False) + "\n")
+                    run.process.stdin.flush()
+                    run.busy = True
+                    run.started_at = time.monotonic()
+                except (BrokenPipeError, OSError, AttributeError):
+                    run.queued.clear()
+            elif not any(task.get("status") not in FINISHED_TASK_STATES for task in run.tasks.values()):
+                self.background_runs.remove(run)
+                self.stop_process(run.process)
+        self.update_status()
+
+    def close_background_runs(self) -> None:
+        runs, self.background_runs = self.background_runs, []
+        for run in runs:
+            core.save_session_settings(run.session_id, permission_mode=run.permission_mode,
+                                       model=run.model, effort=run.effort)
+            self.stop_process(run.process, force=True)
 
     def begin_autonomous_reply(self) -> None:
         """Display a follow-up turn triggered by a completed background task."""
-        self.current_reply = self.add_message("assistant", "⠋ Continuing after background work…")
+        self.current_reply = self.add_message("assistant", "⠋ Continuing…")
+        self._generation += 1  # A new turn: stale interrupt timers must not stop it.
         self.reply_text = ""
         self._streamed = False
         self._tools.clear()
@@ -1993,7 +2576,7 @@ class ClaudeChatApp(App):
             self.show_session_details(self.state.session_id)
 
     def ask_questions(self, process: subprocess.Popen, event: dict, index: int = 0,
-                      answers: dict | None = None) -> None:
+                      answers: dict | None = None, context: str = "") -> None:
         questions = (event.get("input") or {}).get("questions", [])
         answers = {} if answers is None else answers
         if index >= len(questions):
@@ -2006,13 +2589,14 @@ class ClaudeChatApp(App):
                 self.answer_permission(process, event["request_id"], False)
                 return
             answers[question["question"]] = core.parse_question_answer(value, question.get("options", []))
-            self.ask_questions(process, event, index + 1, answers)
+            self.ask_questions(process, event, index + 1, answers, context)
 
-        self.push_screen(QuestionScreen(question), chosen)
+        self.push_screen(QuestionScreen(question, context), chosen)
 
     def answer_permission(self, process: subprocess.Popen, request_id: int, allowed: bool,
                           answers: dict | None = None, always_tool: str | None = None) -> None:
-        if process is not self.state.process or process.poll() is not None:
+        shown = process is self.state.process
+        if not shown and self.background_run(process) is None or process.poll() is not None:
             return
         response = {"type": "permission_response", "request_id": request_id, "allow": allowed}
         if answers is not None:
@@ -2022,11 +2606,16 @@ class ClaudeChatApp(App):
         try:
             process.stdin.write(json.dumps(response) + "\n")
             process.stdin.flush()
+        except (BrokenPipeError, OSError, AttributeError):
+            if shown:
+                self.finish_error("Could not respond to the permission request.")
+            else:
+                self.notify("Could not answer the background session.", severity="error")
+            return
+        if shown:  # Notes belong to the conversation on screen.
             self.add_note("✓ Answer sent" if answers is not None else
                           (f"✓ Always allow {always_tool} in this project" if always_tool else
                            "✓ Action allowed" if allowed else "✗ Action denied"))
-        except (BrokenPipeError, OSError, AttributeError):
-            self.finish_error("Could not respond to the permission request.")
 
     def process_ended(self, process: subprocess.Popen) -> None:
         if process is self.state.process:
@@ -2034,11 +2623,22 @@ class ClaudeChatApp(App):
                 self.finish_error("Claude stopped before completing the response.")
             else:
                 self.close_process()
+            return
+        run = self.background_run(process)
+        if run is not None:
+            self.background_runs.remove(run)
+            if run.busy:
+                self.notify(f"“{run.title}” stopped before completing its response.",
+                            severity="error", timeout=10)
+            self.update_status()
 
     def finish_error(self, message: str) -> None:
         self.busy = False
+        self.injection_pending = False
+        self.interrupt_requested_at = None
         self.add_note(message, "cost")
         self.close_process(force=True)
+        self.update_status()
 
     def close_process(self, force: bool = False) -> None:
         self.save_current_settings()
@@ -2066,6 +2666,10 @@ class ClaudeChatApp(App):
                 sidebar.refresh_tasks()
             if next(iter(self.query("#status")), None) is not None:
                 self.update_status()
+        self.stop_process(process, force)
+
+    @staticmethod
+    def stop_process(process: subprocess.Popen, force: bool = False) -> None:
         try:
             if process.poll() is None:
                 if not force:
@@ -2087,20 +2691,52 @@ class ClaudeChatApp(App):
                     stream.close()
 
     def action_cancel(self) -> None:
-        if self.busy:
-            self._generation += 1
-            self.close_process(force=True)
-            self.busy = False
-            self.add_note("Response interrupted · the session will resume with the next message.")
-        else:
+        if not self.busy:
             self.action_quit()
+            return
+        if self.queued_prompts:
+            # Stopping means "let me redirect": hand queued text back for editing.
+            composer = self.query_one("#composer", Composer)
+            restored = "\n\n".join(prompt for prompt, _, _ in self.queued_prompts)
+            composer.load_text("\n\n".join(part for part in (restored, composer.text) if part))
+            self.queued_prompts.clear()
+            self.add_note("Queued messages returned to the prompt.")
+        if self.interrupt_requested_at is None and self.worker_request({"type": "interrupt"}):
+            # A clean stop keeps the process, its background agents, and jobs alive.
+            self.interrupt_requested_at = time.monotonic()
+            self.add_note("Interrupting… press Ctrl+C again to force-stop Claude.")
+            generation = self._generation
+            self.set_timer(5, lambda: self.force_interrupt(generation))
+        else:
+            self.force_interrupt(self._generation)
+
+    def force_interrupt(self, generation: int) -> None:
+        """Stop the Claude process when a clean interrupt did not end the turn."""
+        if not self.busy or generation != self._generation:
+            return
+        self._generation += 1
+        self.interrupt_requested_at = None
+        self.injection_pending = False
+        self.close_process(force=True)
+        self.busy = False
+        self.add_note("Response stopped · the session will resume with the next message.")
+        self.update_status()
 
     def action_quit(self) -> None:
+        working = [run for run in self.background_runs if run.busy]
+        if working and time.monotonic() - self.quit_requested_at > 5:
+            self.quit_requested_at = time.monotonic()
+            self.notify(f"{len(working)} background session(s) still working. "
+                        "Quit again within 5 seconds to stop them and exit.",
+                        severity="warning", timeout=5)
+            return
         self.close_process()
+        self.close_background_runs()
         self.exit()
 
     def on_unmount(self) -> None:
         self.close_process(force=True)
+        self.close_background_runs()
 
     def command(self, prompt: str) -> bool:
         command, _, value = prompt.partition(" ")
@@ -2144,9 +2780,9 @@ class ClaudeChatApp(App):
                 from .mcp_config import command as mcp_command
                 with self.suspend():
                     result = mcp_command(parts)
-                self.add_note("MCP authentication completed. Restart this chat's connection to load it."
+                self.add_note("MCP authentication completed."
                               if result == 0 else f"MCP login exited with status {result}.")
-                self.close_process()
+                self.restart_worker("Connector sign-in")
             elif parts and parts[0] in ("reconnect", "enable", "disable") and len(parts) == 2:
                 if self.state.process is None or self.state.process.poll() is not None:
                     self.start_process(self._generation)
@@ -2167,7 +2803,7 @@ class ClaudeChatApp(App):
                 with self.suspend():
                     result = mcp_command(parts)
                 self.add_note(f"MCP import exited with status {result}.")
-                self.close_process()
+                self.restart_worker("Connector import")
                 self.action_mcp()
             else:
                 self.add_note("MCP: /mcp, /mcp add, /mcp add-json, /mcp remove, "
@@ -2211,55 +2847,36 @@ class ClaudeChatApp(App):
             else:
                 self.action_sessions()
         elif command in ("/new", "/clear"):
-            self.close_process()
-            self.state.session_id = None
-            self.state.permission_mode = self.state.default_permission_mode
-            self.state.model = self.state.default_model
-            self.state.effort = self.state.default_effort
-            self.initial_session = None
-            self.background_tasks.clear()
-            self.query_one("#workspace-sidebar", WorkspaceSidebar).refresh_tasks()
-            area = self.query_one("#conversation", ConversationScroll)
-            area.remove_children()
-            area.reset_follow()
-            self.add_note("New conversation ready.")
-            self.update_status()
-        elif command in ("/model", "/effort", "/mode", "/cwd"):
+            self.start_new_conversation()
+        elif command == "/model":
             if not value:
-                if command == "/mode":
-                    self.push_screen(ModePicker(self.state.permission_mode), self.set_permission_mode)
-                    return True
-                self.add_note(f"A value is required for {command}.")
-                return True
-            if command == "/effort" and value not in ("low", "medium", "high", "xhigh", "max"):
-                self.add_note("Effort: low, medium, high, xhigh, max")
-                return True
-            if command == "/mode" and value not in ("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions"):
-                self.add_note("Mode: manual, acceptEdits, auto, dontAsk, plan, bypassPermissions")
-                return True
-            if command == "/cwd":
-                path = Path(value).expanduser().resolve()
-                if not path.is_dir():
-                    self.add_note("Directory not found.")
-                    return True
-            self.close_process()
-            if command == "/model": self.state.model = value
-            if command == "/effort": self.state.effort = value
-            if command == "/mode":
-                self.state.permission_mode = value
-            if command == "/cwd":
-                self.state.cwd = path
-                self.query_one("#workspace-sidebar", WorkspaceSidebar).set_root(path)
-                self.state.session_id = None
-                self.state.permission_mode = self.state.default_permission_mode
-                self.state.model = self.state.default_model
-                self.state.effort = self.state.default_effort
-                self.initial_session = None
-                self.reload_command_catalog()
+                self.choose_model()
             else:
-                self.save_current_settings()
-            self.add_note(f"{command[1:]}: {value}")
-            self.update_status()
+                self.apply_setting("model", None if value == "default" else value)
+        elif command == "/effort":
+            if not value:
+                self.choose_effort()
+            elif value == "default" or value in core.EFFORT_LEVELS:
+                self.apply_setting("effort", None if value == "default" else value)
+            else:
+                self.add_note("Effort: default, " + ", ".join(core.EFFORT_LEVELS))
+        elif command == "/mode":
+            if not value:
+                self.push_screen(ModePicker(self.state.permission_mode), self.set_permission_mode)
+            elif value in core.PERMISSION_MODES:
+                self.apply_setting("permission_mode", value)
+            else:
+                self.add_note("Mode: manual, acceptEdits, auto, dontAsk, plan, bypassPermissions")
+        elif command == "/cwd":
+            if not value:
+                self.add_note(f"Working directory: {self.state.cwd} · /cwd DIRECTORY starts "
+                              "a new session there.")
+                return True
+            path = Path(value).expanduser().resolve()
+            if not path.is_dir():
+                self.add_note("Directory not found.")
+                return True
+            self.start_new_conversation(path)
         elif command == "/cost":
             prefix = f"Spent in this tool: ${self.tool_spend:.4f}"
             if self.starting_balance is not None:
@@ -2289,6 +2906,31 @@ class ClaudeChatApp(App):
             return False
         return True
 
+    def start_new_conversation(self, cwd: Path | None = None) -> None:
+        """Start fresh, leaving a working session running in the background."""
+        self.detach_current()
+        self.state.session_id = None
+        self.state.permission_mode = self.state.default_permission_mode
+        self.state.model = self.state.default_model
+        self.state.effort = self.state.default_effort
+        self.initial_session = None
+        self.active_model = None
+        self.restart_after_turn = False
+        self.background_tasks = {}
+        sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
+        sidebar.tasks = self.background_tasks
+        sidebar.refresh_tasks()
+        if cwd is not None and cwd != self.state.cwd:
+            self.state.cwd = cwd
+            sidebar.set_root(cwd)
+            self.reload_command_catalog()
+        area = self.query_one("#conversation", ConversationScroll)
+        area.remove_children()
+        area.reset_follow()
+        self.add_note(f"New conversation ready · Claude works in {self.state.cwd}"
+                      " · /cwd DIRECTORY or “Session · New in another project” to change.")
+        self.update_status()
+
     def action_sessions(self) -> None:
         self.show_sessions()
 
@@ -2297,31 +2939,48 @@ class ClaudeChatApp(App):
             self.open_session(session_id)
 
     def open_session(self, session_id: str) -> None:
-        self.close_process()
+        if session_id == self.state.session_id and self.busy:
+            self.notify("This session is already open and working.")
+            return
+        self.detach_current()
+        run = next((item for item in self.background_runs if item.session_id == session_id), None)
+        if run is not None:
+            self.background_runs.remove(run)
+            self.queued_prompts = run.queued
         self.state.session_id = session_id
         self.clear_last_session_offer()
         if core.session_file(session_id):
             core.save_last_session(session_id)
-        saved = core.load_session_settings(session_id)
+        saved = ({"permission_mode": run.permission_mode, "model": run.model, "effort": run.effort}
+                 if run else core.load_session_settings(session_id))
         self.state.permission_mode = (
-            self.state.default_permission_mode if self.state.permission_mode_override else
+            self.state.default_permission_mode if self.state.permission_mode_override and not run else
             saved.get("permission_mode") or self.state.default_permission_mode
         )
-        self.state.model = (self.state.default_model if self.state.model_override else
+        self.state.model = (self.state.default_model if self.state.model_override and not run else
                             saved.get("model", self.state.default_model))
-        self.state.effort = (self.state.default_effort if self.state.effort_override else
+        self.state.effort = (self.state.default_effort if self.state.effort_override and not run else
                              saved.get("effort", self.state.default_effort))
         self.save_current_settings()
         self.initial_session = session_id
-        self.background_tasks = load_saved_tasks(core.session_file(session_id))
+        self.active_model = run.active_model if run else None
+        self.background_tasks = run.tasks if run else load_saved_tasks(core.session_file(session_id))
         sidebar = self.query_one("#workspace-sidebar", WorkspaceSidebar)
         sidebar.tasks = self.background_tasks
         sidebar.refresh_tasks()
         info = get_session_info(session_id)
-        if info and info.cwd and Path(info.cwd).is_dir():
+        if run:
+            self.state.cwd = run.cwd
+        elif info and info.cwd and Path(info.cwd).is_dir():
             self.state.cwd = Path(info.cwd)
         sidebar.set_root(self.state.cwd)
-        self.reload_command_catalog()
+        if run:
+            # Reattach to the process that kept working in the background.
+            self.state.process = run.process
+            self.previous_process_total = run.previous_process_total
+            self.current_process_has_results = run.has_results
+        else:
+            self.reload_command_catalog()
         area = self.query_one("#conversation", ConversationScroll)
         area.remove_children()
         area.reset_follow()
@@ -2329,9 +2988,17 @@ class ClaudeChatApp(App):
         if previous:
             for role, content in previous:
                 self.add_message(role, content)
-            self.add_note(f"{len(previous)} previous messages loaded · session {session_id}")
+            self.add_note(f"{len(previous)} previous messages loaded · session {session_id}"
+                          f" · {self.state.cwd}")
         else:
-            self.add_note(f"Session {session_id} · local history unavailable")
+            self.add_note(f"Session {session_id} · local history unavailable · {self.state.cwd}")
+        if run and run.busy:
+            self.current_reply = self.add_message("assistant", "⠋ Still working…")
+            self.reply_text = ""
+            self._streamed = False
+            self._tools.clear()
+            self._started_at = run.started_at
+            self.busy = True
         self.update_status()
         self.query_one("#composer", TextArea).focus()
 

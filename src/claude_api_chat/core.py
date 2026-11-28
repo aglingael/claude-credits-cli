@@ -33,7 +33,17 @@ except ImportError:
 PROJECTS = Path.home() / ".claude" / "projects"
 SESSION_MODES = user_data_path("claude-credits-cli") / "session-modes"
 LAST_SESSION = user_data_path("claude-credits-cli") / "last-session.json"
+MODEL_CACHE = user_data_path("claude-credits-cli") / "models.json"
 PERMISSION_MODES = frozenset(("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions"))
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+# Used until Claude reports its own catalog (first launch, offline start).
+FALLBACK_MODELS = (
+    {"value": "default", "displayName": "Default (recommended)",
+     "description": "Claude Code's recommended model"},
+    {"value": "opus", "displayName": "Opus", "description": "Most capable for complex work"},
+    {"value": "sonnet", "displayName": "Sonnet", "description": "Fast and capable for routine tasks"},
+    {"value": "haiku", "displayName": "Haiku", "description": "Fastest for simple tasks"},
+)
 COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
 COMMANDS = ("/help", "/multi", "/sessions", "/resume", "/new", "/clear",
             "/model", "/effort", "/mode", "/awake", "/cwd", "/status", "/cost",
@@ -43,7 +53,7 @@ COMMANDS = ("/help", "/multi", "/sessions", "/resume", "/new", "/clear",
 def complete_command(text, index):
     line = readline.get_line_buffer() if readline else ""
     if line.startswith("/model "):
-        options = ("sonnet", "opus", "haiku")
+        options = tuple(item["value"] for item in load_model_catalog())
     elif line.startswith("/effort "):
         options = ("low", "medium", "high", "xhigh", "max")
     elif line.startswith("/mode "):
@@ -366,6 +376,98 @@ def save_last_session(session_id: str | None) -> None:
         pass
 
 
+def load_model_catalog() -> list[dict]:
+    """Return Claude's last reported model list, or a small built-in list."""
+    try:
+        data = json.loads(MODEL_CACHE.read_text(encoding="utf-8"))
+        models = [item for item in data.get("models", [])
+                  if isinstance(item, dict) and isinstance(item.get("value"), str)]
+        if models:
+            return models
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return [dict(item) for item in FALLBACK_MODELS]
+
+
+def save_model_catalog(models) -> list[dict]:
+    models = [item for item in models or []
+              if isinstance(item, dict) and isinstance(item.get("value"), str)]
+    if not models:
+        return load_model_catalog()
+    try:
+        MODEL_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = MODEL_CACHE.with_name(MODEL_CACHE.name + f".{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(json.dumps({"models": models}), encoding="utf-8")
+            temporary.replace(MODEL_CACHE)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return models
+
+
+def pretty_model(model_id: str | None) -> str:
+    """Turn an ID such as claude-opus-5-5 or claude-fable-5-2[1m] into "Opus 5.5"."""
+    if not model_id:
+        return ""
+    base, _, suffix = model_id.partition("[")
+    if not base.startswith("claude-"):
+        return model_id
+    parts = [part for part in base.removeprefix("claude-").split("-")
+             if not (part.isdigit() and len(part) == 8)]  # Drop date stamps.
+    names = [part for part in parts if not part.isdigit()]
+    numbers = [part for part in parts if part.isdigit()]
+    if not names:
+        return model_id
+    label = " ".join(name.capitalize() for name in names)
+    if numbers:
+        label += " " + ".".join(numbers)
+    if suffix.rstrip("]"):
+        label += f" ({suffix.rstrip(']').upper()} context)"
+    return label
+
+
+def model_label(model: str | None, catalog: list[dict] | None = None,
+                active: str | None = None) -> str:
+    """Describe the model actually in use, never just "default"."""
+    entry = next((item for item in catalog or [] if item.get("value") == (model or "default")), {})
+    resolved = active or (model if model and model.startswith("claude-") else entry.get("resolvedModel"))
+    if resolved and model and "[" in model and "[" not in resolved:
+        resolved += model[model.index("["):]  # Keep the context-window variant, e.g. [1m].
+    default = not model or model == "default"
+    if not resolved:
+        # Only until Claude reports its catalog (first launch).
+        return "Claude Code default" if default else entry.get("displayName") or model
+    return pretty_model(resolved) + (" (default)" if default else "")
+
+
+def default_effort() -> str:
+    """Effort Claude Code uses when none is chosen: env, user setting, else high.
+
+    Claude Code may also apply a per-model default that the SDK does not
+    report; "high" is the documented default for current models.
+    """
+    if os.environ.get("CLAUDE_CODE_EFFORT_LEVEL") in EFFORT_LEVELS:
+        return os.environ["CLAUDE_CODE_EFFORT_LEVEL"]
+    try:
+        value = json.loads((Path.home() / ".claude" / "settings.json").read_text(
+            encoding="utf-8")).get("effortLevel")
+    except (OSError, ValueError, AttributeError):
+        value = None
+    return value if value in EFFORT_LEVELS else "high"
+
+
+def effort_label(effort: str | None) -> str:
+    return effort or f"{default_effort()} (default)"
+
+
+def display_path(path: Path | str) -> str:
+    text = str(path)
+    home = str(Path.home())
+    return "~" + text[len(home):] if text == home or text.startswith(home + os.sep) else text
+
+
 def session_mode_path(session_id: str) -> Path:
     return SESSION_MODES / (hashlib.sha256(session_id.encode("utf-8")).hexdigest() + ".json")
 
@@ -656,7 +758,8 @@ def worker_command(state):
 def show_status(state):
     print(colored(f"Session: {state.session_id or 'new'}", "2"))
     print(colored(f"Directory: {state.cwd}", "2"))
-    print(colored(f"Model: {state.model or 'default'}  |  Effort: {state.effort or 'default'}", "2"))
+    print(colored(f"Model: {model_label(state.model, load_model_catalog())}  |  "
+                  f"Effort: {effort_label(state.effort)}", "2"))
     print(colored(f"Permissions: {state.permission_mode or 'Claude default'}", "2"))
     if state.max_budget_usd is not None:
         print(colored(f"Per-process limit: USD {state.max_budget_usd:.2f}", "2"))
@@ -713,7 +816,9 @@ def local_command(prompt, state):
             save_session_settings(state.session_id, model=value)
             print(colored(f"Model: {value}", "2"))
         else:
-            print(f"Current model: {state.model or 'default'}")
+            catalog = load_model_catalog()
+            print(f"Current model: {model_label(state.model, catalog)}")
+            print("Available: " + ", ".join(item["value"] for item in catalog))
     elif command == "/effort":
         if value in ("low", "medium", "high", "xhigh", "max"):
             close_process(state)
