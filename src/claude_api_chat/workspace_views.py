@@ -57,6 +57,10 @@ def short_task_description(task: dict) -> str:
     return value
 
 
+def task_kind(task: dict) -> str:
+    return "Agent" if task.get("task_type") in {"subagent", "local_agent"} else "Task"
+
+
 def task_cache_path(session_id: str) -> Path:
     return TASK_CACHE / (hashlib.sha256(session_id.encode("utf-8")).hexdigest() + ".json")
 
@@ -80,7 +84,7 @@ def save_task_cache(session_id: str | None, tasks: dict[str, dict]) -> None:
 
 
 def task_label(task: dict) -> Text:
-    kind = "Agent" if task.get("task_type") == "subagent" else "Task"
+    kind = task_kind(task)
     description = short_task_description(task)
     status = str(task.get("status", "running"))
     color = ("#79c99a" if status in {"completed", "success"} else
@@ -94,7 +98,7 @@ def task_label(task: dict) -> Text:
 
 
 def compact_task_label(task: dict) -> Text:
-    kind = "Agent" if task.get("task_type") == "subagent" else "Task"
+    kind = task_kind(task)
     status = str(task.get("status", "running"))
     color = ("#79c99a" if status in {"completed", "success"} else
              "#e0b875" if status in {"running", "in_progress", "pending"} else "#e58a6b")
@@ -170,11 +174,11 @@ class TaskPanel(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="task-card"):
             yield Label("Background tasks & agents", id="task-title")
-            yield Static("Live work in this session · agents are shown as tasks", id="task-subtitle")
+            yield Static("Live work and completed history in this session", id="task-subtitle")
             yield OptionList(id="task-list")
             yield Static(id="task-detail")
             with Horizontal(id="task-actions"):
-                yield Button("Stop task", id="stop-task")
+                yield Button("Stop selected", id="stop-task")
                 yield Button("Open output", id="open-task-output")
                 yield Button("Close", id="close-task")
             yield Static("↑↓ select  ·  Tab actions  ·  Esc close", id="task-footer")
@@ -408,7 +412,7 @@ class WorkspaceSidebar(Vertical):
             yield Button("Preview", id="workspace-preview-link")
             yield Button("Open", id="workspace-open-link")
             yield Button("Reveal", id="workspace-reveal-link")
-        yield Button("Stop selected task", id="workspace-stop-task", variant="error")
+        yield Button("Stop selected", id="workspace-stop-task", variant="error")
         with Horizontal(id="workspace-actions"):
             yield Button("Expand", id="workspace-expand")
             yield Button("Hide", id="workspace-hide")

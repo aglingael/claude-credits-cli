@@ -35,7 +35,7 @@ from claude_agent_sdk import (fork_session, get_session_info, list_sessions,
 from . import core
 from .auth import BILLING_URL
 from .workspace_views import (FINISHED_TASK_STATES, FilePanel, TaskPanel, WorkspaceSidebar,
-                              load_saved_tasks, save_task_cache)
+                              load_saved_tasks, save_task_cache, task_kind)
 from .integration_views import McpPanel, SkillsPanel, TerminalPanel
 
 
@@ -854,7 +854,7 @@ class ClaudeChatApp(App):
         yield Header()
         with Horizontal(id="status-row"):
             yield Static(id="status")
-            yield Button("Tasks 0", id="tasks-switch")
+            yield Button("Active 0 tasks · 0 agents", id="tasks-switch")
             yield Button("manual ▾", id="mode-switch")
             yield Link("Actual balance: Console ↗", url=BILLING_URL, id="billing-status")
         with Horizontal(id="main-body"):
@@ -907,9 +907,13 @@ class ClaudeChatApp(App):
         self.query_one("#status", Static).update(
             status)
         self.query_one("#mode-switch", Button).label = f"{self.state.permission_mode} ▾"
-        active = sum(task.get("status") not in FINISHED_TASK_STATES
-                     for task in self.background_tasks.values())
-        self.query_one("#tasks-switch", Button).label = f"Tasks {active}/{len(self.background_tasks)}"
+        active_tasks = [task for task in self.background_tasks.values()
+                        if task.get("status") not in FINISHED_TASK_STATES]
+        task_count = sum(task_kind(task) == "Task" for task in active_tasks)
+        agent_count = len(active_tasks) - task_count
+        self.query_one("#tasks-switch", Button).label = (
+            f"Active {task_count} task{'s' if task_count != 1 else ''} · "
+            f"{agent_count} agent{'s' if agent_count != 1 else ''}")
 
     def refresh_task_timers(self) -> None:
         if not any(task.get("status") not in FINISHED_TASK_STATES for task in self.background_tasks.values()):

@@ -28,7 +28,7 @@ from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ClaudeC
 from claude_api_chat.integration_views import McpPanel, SkillsPanel, TerminalPanel
 from claude_api_chat.workspace_views import (FilePanel, TaskPanel, WorkspaceSidebar,
                                               load_saved_tasks, save_task_cache, task_duration,
-                                              short_task_description)
+                                              short_task_description, task_kind)
 from claude_agent_sdk.types import (AssistantMessage, ResultMessage, TaskStartedMessage,
                                     TaskUpdatedMessage, TextBlock, ToolUseBlock)
 from claude_agent_sdk import SDKSessionInfo
@@ -63,6 +63,8 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(short_task_description({
             "description": "cd /some/very/long/worktree && xcodebuild archive -scheme App"
         }), "xcodebuild archive -scheme App")
+        self.assertEqual(task_kind({"task_type": "local_agent"}), "Agent")
+        self.assertEqual(task_kind({"task_type": "shell"}), "Task")
 
     def test_keep_awake_starts_and_releases_mac_inhibitor(self):
         process = SimpleNamespace(poll=lambda: None)
@@ -466,7 +468,11 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 app.state.process = process
                 app.receive_event(process, {"type": "task_started", "task_id": "agent-1",
                                             "description": "Review code", "task_type": "subagent"})
-                self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks 1/1")
+                app.receive_event(process, {"type": "task_started", "task_id": "build-1",
+                                            "description": "Build app", "task_type": "shell"})
+                app.receive_event(process, {"type": "task_updated", "task_id": "build-1",
+                                            "patch": {"status": "completed"}})
+                self.assertEqual(str(app.query_one("#tasks-switch").label), "Active 0 tasks · 1 agent")
                 app.action_tasks()
                 await pilot.pause()
                 sidebar = app.query_one("#workspace-sidebar", WorkspaceSidebar)
@@ -487,7 +493,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.loads(process.stdin.getvalue().splitlines()[-1])["task_id"], "agent-1")
                 app.receive_event(process, {"type": "task_updated", "task_id": "agent-1",
                                             "patch": {"status": "killed"}})
-                self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks 0/1")
+                self.assertEqual(str(app.query_one("#tasks-switch").label), "Active 0 tasks · 0 agents")
                 self.assertTrue(stop_button.disabled)
                 app.state.process = None
                 await pilot.press("escape")
@@ -521,7 +527,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                                         "description": "Build app", "task_type": "shell"})
             app.receive_event(process, {"type": "task_updated", "task_id": "build-1",
                                         "patch": {"status": "completed"}})
-            self.assertEqual(str(app.query_one("#tasks-switch").label), "Tasks 0/1")
+            self.assertEqual(str(app.query_one("#tasks-switch").label), "Active 0 tasks · 0 agents")
             app.receive_event(process, {"type": "stream_event", "event": {
                 "delta": {"type": "text_delta", "text": "Build finished."}}})
             self.assertTrue(app.busy)
