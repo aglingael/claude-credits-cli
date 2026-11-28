@@ -271,6 +271,33 @@ class TaskPanel(ModalScreen[None]):
         self.dismiss(None)
 
 
+async def reveal_in_tree(tree: DirectoryTree, target: Path) -> bool:
+    """Open the folders leading to a file and put the tree's cursor on it."""
+    try:
+        parts = target.resolve().relative_to(Path(tree.path).resolve()).parts
+    except ValueError:
+        return False
+    node = tree.root
+    for depth, part in enumerate(parts):
+        if not (node.data and node.data.loaded and node.children):
+            await tree.reload_node(node)  # Loads the folder's entries and opens it.
+        child = next((item for item in node.children
+                      if item.data and Path(item.data.path).name == part), None)
+        if child is None:
+            return False  # Hidden by the tree's filter (such as .venv) or gone.
+        if depth < len(parts) - 1:
+            await tree.reload_node(child)
+        node = child
+
+    def place_cursor() -> None:
+        tree.move_cursor(node)
+        tree.scroll_to_node(node, animate=False)
+
+    # Lines of newly opened folders are laid out on the next refresh.
+    tree.call_after_refresh(place_cursor)
+    return True
+
+
 class ProjectTree(DirectoryTree):
     def filter_paths(self, paths: Iterable[Path]) -> Iterable[Path]:
         hidden = {".git", ".venv", "node_modules", "__pycache__", ".next"}
@@ -318,6 +345,12 @@ class FilePanel(ModalScreen[None]):
         self.query_one("#file-tree", ProjectTree).focus()
         if self.initial_file:
             self.preview_file(self.initial_file)
+            self.run_worker(self.reveal_initial_file(), exclusive=True)
+
+    async def reveal_initial_file(self) -> None:
+        """Show where the previewed file lives: folders opened, cursor on it."""
+        if self.initial_file is not None:
+            await reveal_in_tree(self.query_one("#file-tree", ProjectTree), self.initial_file)
 
     def on_directory_tree_file_selected(self, event: DirectoryTree.FileSelected) -> None:
         self.preview_file(event.path)
@@ -477,30 +510,21 @@ class WorkspaceSidebar(Vertical):
             self.query_one("#workspace-task-list", OptionList).focus()
 
     async def reveal_file(self, path: Path) -> None:
-        """Expand the tree to a linked file and let the user choose how to open it."""
+        """Open the tree down to a linked file and let the user choose how to open it."""
         path = path.resolve()
         self.linked_file = path
-        root = path.parent
-        if root != self.root_path:
-            self.set_root(root)
+        project = self.app.state.cwd.resolve()
+        # Keep the project as the root when the file is inside it; open folders to it.
+        self.set_root(project if path.is_relative_to(project) else path.parent)
         self.show_mode("files", toggle=False)
         self.query_one("#workspace-linked", Static).update(f"Linked file: {path.name}")
         self.query_one("#workspace-linked", Static).display = True
         self.query_one("#workspace-link-actions", Horizontal).display = True
         tree = self.query_one("#workspace-file-tree", ProjectTree)
-        await tree.reload()
-        node = tree.root
-        child = next((item for item in node.children if item.data and
-                      item.data.path == path), None)
-        if child is None:
+        if await reveal_in_tree(tree, path):
+            self.query_one("#workspace-note", Static).update("Enter to preview · ⤢ for full view")
+        else:
             self.query_one("#workspace-note", Static).update(str(path))
-            return
-        node = child
-        tree.select_node(node)
-        tree.move_cursor(node)
-        tree.scroll_to_node(node, animate=False)
-        self.query_one("#workspace-note", Static).update(
-            "Enter to preview · Expand for full view")
 
     def hide(self) -> None:
         self.remove_class("visible")

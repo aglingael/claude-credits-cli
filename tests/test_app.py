@@ -649,8 +649,10 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 sidebar = app.query_one("#workspace-sidebar", WorkspaceSidebar)
                 self.assertTrue(sidebar.has_class("visible"))
                 self.assertEqual(sidebar.mode, "files")
-                self.assertEqual(sidebar.root_path, folder.resolve())
+                self.assertEqual(sidebar.root_path, Path(root).resolve())  # The project stays the root.
                 self.assertEqual(sidebar.linked_file, path.resolve())
+                tree = sidebar.query_one("#workspace-file-tree")
+                self.assertEqual(Path(tree.cursor_node.data.path).resolve(), path.resolve())
                 await pilot.click("#workspace-preview-link")
                 await pilot.pause()
                 self.assertIsInstance(app.screen, FilePanel)
@@ -2303,6 +2305,32 @@ for number, line in enumerate(prompts, 1):
         edit = {"name": "Edit", "input": {"old_string": "a - b", "new_string": "a + b"}}
         rows, _ = result_rows(edit, {"content": "updated"})
         self.assertEqual([str(row) for row in rows], ["Updated · +1 −1 lines", "- a - b", "+ a + b"])
+
+    async def test_file_preview_opens_the_tree_down_to_the_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            nested = Path(root) / "src" / "app" / "core"
+            nested.mkdir(parents=True)
+            target = nested / "engine.py"
+            target.write_text("run = True\n", encoding="utf-8")
+            (Path(root) / "README.md").write_text("hi\n", encoding="utf-8")
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause()
+                app.open_project_file(target)
+                tree = None
+                for _ in range(40):
+                    await pilot.pause(0.05)
+                    if isinstance(app.screen, FilePanel):
+                        tree = app.screen.query_one("#file-tree")
+                        node = tree.cursor_node
+                        if node is not None and node.data and Path(node.data.path).resolve() == target.resolve():
+                            break
+                self.assertIsInstance(app.screen, FilePanel)
+                self.assertEqual(Path(tree.cursor_node.data.path).resolve(), target.resolve())
+                opened = [node for node in (tree.cursor_node.parent, tree.cursor_node.parent.parent)]
+                self.assertTrue(all(node.is_expanded for node in opened))
+                self.assertEqual(app.screen.selected_path, target.resolve())
+                app.action_quit()
 
 
 class FakeWorker:
