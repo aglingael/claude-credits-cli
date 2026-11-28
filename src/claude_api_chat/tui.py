@@ -27,7 +27,8 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.theme import Theme
-from textual.widgets import Button, DataTable, Header, Input, Label, Link, Markdown, OptionList, Static, TextArea
+from textual.widgets import (Button, Collapsible, DataTable, Header, Input, Label, Link, Markdown,
+                             OptionList, Static, TextArea)
 from textual.widgets.option_list import Option
 from textual.widgets._markdown import MarkdownFence
 from platformdirs import user_data_path
@@ -41,6 +42,7 @@ from .auth import BILLING_URL
 from .workspace_views import (FINISHED_TASK_STATES, FilePanel, TaskPanel, WorkspaceSidebar,
                               load_saved_tasks, save_task_cache, task_kind)
 from .integration_views import McpPanel, SkillsPanel, TerminalPanel
+from .transcript import ToolLine, history_items, todo_lines, tool_name
 
 
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -53,6 +55,7 @@ EFFORT_HELP = {"low": "Fastest answers, minimal thinking", "medium": "Balanced s
                "high": "Deep reasoning", "xhigh": "Extended reasoning depth",
                "max": "Maximum reasoning, slowest"}
 VALUE_COMMANDS = ("/model", "/effort", "/mode")
+SPINNER = "·✢✳✶✻✽✻✶✳✢"
 
 
 @dataclass
@@ -109,6 +112,10 @@ def turn_cost(previous_total: float | None, cost: float, resumed: bool) -> float
     return cost - previous_total if cost >= previous_total else None
 
 
+def format_tokens(count: int) -> str:
+    return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
+
+
 def process_alive(process) -> bool:
     poll = getattr(process, "poll", None)
     return poll is not None and poll() is None
@@ -154,11 +161,13 @@ class ActionFence(MarkdownFence):
 class ChatMarkdown(Markdown):
     BLOCKS = {**Markdown.BLOCKS, "fence": ActionFence, "code_block": ActionFence}
 
-
-class FilePreviewButton(Button):
-    def __init__(self, path: Path) -> None:
-        super().__init__("Preview file")
-        self.path = path
+    def set_text(self, text: str) -> None:
+        """Show text, even while mounting: Markdown's mount would overwrite an update."""
+        if not self.is_mounted and getattr(self, "_initial_markdown", None) is not None:
+            self._initial_markdown = text
+            self._markdown = text  # Keep .source current until the mount renders it.
+        else:
+            self.update(text)
 
 
 def local_link_path(href: str, cwd: Path) -> Path | None:
@@ -283,6 +292,10 @@ class Composer(TextArea):
             event.stop()
         elif event.key == "enter":
             self.post_message(self.Submitted())
+            event.prevent_default()
+            event.stop()
+        elif event.key == "escape" and self.app.busy:
+            self.app.action_cancel()  # As in Claude Code: Esc interrupts.
             event.prevent_default()
             event.stop()
         elif event.key in ("shift+enter", "ctrl+o", "alt+enter"):
@@ -1035,13 +1048,16 @@ class ClaudeChatApp(App):
     .assistant-message { background: transparent; }
     .message { link-color: #d9a28c; link-style: underline; }
     .tool { width: 100%; max-width: 132; color: #a99e96; padding-left: 1; height: auto; }
-    .tool-file { width: 100%; max-width: 132; height: 3; padding-left: 1; align: left middle; }
-    .tool-file Static { width: 1fr; color: #a99e96; }
-    .tool-file Button { width: auto; min-width: 15; height: 3; margin-right: 1; }
     .cost { width: 100%; max-width: 132; color: #d4a66a; padding-left: 1; height: auto; }
     .billing-note { width: 100%; max-width: 132; height: auto; padding-left: 1; }
     .billing-note Static { width: auto; height: auto; }
     .billing-note Link { width: auto; height: auto; }
+    #activity { display: none; height: auto; max-height: 12; padding: 0 2; background: #171716; }
+    #activity.visible { display: block; }
+    .thinking { width: 100%; max-width: 132; height: auto; margin: 0; padding: 0; border: none;
+                background: transparent; }
+    .thinking CollapsibleTitle { color: #a99e96; text-style: italic; padding: 0 1; }
+    .thinking-text { color: #8f857e; text-style: italic; padding: 0 2; }
     #composer-row { height: 5; border: round #6c4b3f; background: #242320; align: left middle; }
     #composer-row:focus-within { border: round #d97757; }
     #composer-row { border-title-color: #a99e96; border-title-align: left; }
@@ -1127,6 +1143,17 @@ class ClaudeChatApp(App):
         # A prompt was sent mid-response and Claude has not answered it yet.
         self.injection_pending = False
         self.interrupt_requested_at: float | None = None
+        # The reply is shown in order: text segments, tool lines, and thinking.
+        self.turn_text = ""
+        self.segment_is_placeholder = False
+        self._tool_lines: dict[str, ToolLine] = {}
+        self.thinking: tuple[Collapsible, Static] | None = None
+        self.thinking_text = ""
+        self.thinking_started = 0.0
+        self.todos: list = []
+        self.turn_tokens = 0
+        self.message_tokens = 0
+        self.running_tools: dict[str, str] = {}
 
     COMMAND_HELP = {
         "/help": "Open the actions window", "/sessions": "Browse sessions across projects and worktrees",
@@ -1179,6 +1206,7 @@ class ClaudeChatApp(App):
         with Vertical(id="slash-wrap"):
             yield Static("SLASH COMMANDS  ·  type to filter", id="slash-heading")
             yield OptionList(id="slash-menu")
+        yield Static(id="activity")
         with Horizontal(id="composer-row"):
             yield Composer(placeholder="Message Claude · Enter send · Shift+Enter newline",
                            id="composer", soft_wrap=True)
@@ -1190,6 +1218,7 @@ class ClaudeChatApp(App):
     def on_mount(self) -> None:
         self.update_status()
         self.set_interval(1, self.refresh_task_timers)
+        self.set_interval(0.25, self.refresh_activity)
         self.query_one("#composer", TextArea).focus()
         if self.initial_session:
             self.open_session(self.initial_session)
@@ -1287,6 +1316,7 @@ class ClaudeChatApp(App):
         agent_count = len(active_tasks) - task_count
         self.query_one("#tasks-switch", Button).label = (
             f"Tasks: {task_count} · Agents: {agent_count}")
+        self.refresh_activity()
 
     def refresh_task_timers(self) -> None:
         if not any(task.get("status") not in FINISHED_TASK_STATES for task in self.background_tasks.values()):
@@ -1303,12 +1333,6 @@ class ClaudeChatApp(App):
 
     def add_note(self, value: str, style: str = "tool") -> None:
         self.query_one("#conversation", VerticalScroll).mount(Static(value, classes=style))
-        self.scroll_if_following()
-
-    def add_file_tool_note(self, value: str, path: Path) -> None:
-        row = Horizontal(classes="tool-file")
-        self.query_one("#conversation", VerticalScroll).mount(row)
-        row.mount(Static(value), FilePreviewButton(path))
         self.scroll_if_following()
 
     def add_billing_note(self, prefix: str, style: str = "tool") -> None:
@@ -1359,12 +1383,7 @@ class ClaudeChatApp(App):
         self.query_one("#conversation", VerticalScroll).scroll_page_down()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if isinstance(event.button, FilePreviewButton):
-            if event.button.path.is_file():
-                self.open_project_file(event.button.path)
-            else:
-                self.notify("This file is not available yet.")
-        elif event.button.id in ("send", "queue"):
+        if event.button.id in ("send", "queue"):
             self.screen.clear_selection()
             self.action_send(queue=event.button.id == "queue")
             self.query_one("#composer", Composer).focus()
@@ -2106,16 +2125,13 @@ class ClaudeChatApp(App):
             self.add_note(attached)
         if injected:
             # Claude Code reads it at its next step, or answers it in a follow-up turn.
+            self.finish_thinking()
             self.current_reply = self.add_message("assistant", "⠋ Claude will read this at its next step…")
             self.reply_text = ""
-            self._streamed = False
+            self.segment_is_placeholder = True
             self.injection_pending = True
         else:
-            self.current_reply = self.add_message("assistant", "⠋ Thinking…")
-            self.reply_text = ""
-            self._streamed = False
-            self._tools.clear()
-            self._started_at = time.monotonic()
+            self.start_reply("⠋ Thinking…")
             self.busy = True
             self._generation += 1
         if self.state.process is None or self.state.process.poll() is not None:
@@ -2323,38 +2339,38 @@ class ClaudeChatApp(App):
                                      process, event["request_id"], choice != "deny",
                                      always_tool=event.get("tool") if choice == "always" else None))
         elif kind == "stream_event":
-            delta = event.get("event", {}).get("delta", {})
+            stream = event.get("event") or {}
+            delta = stream.get("delta") or {}
+            if stream.get("type") == "message_start":
+                self.turn_tokens += self.message_tokens
+                self.message_tokens = 0
+            elif stream.get("type") == "message_delta":
+                tokens = (stream.get("usage") or {}).get("output_tokens")
+                if isinstance(tokens, int):
+                    self.message_tokens = tokens
             if delta.get("type") == "text_delta":
                 if not self.busy:
                     self.begin_autonomous_reply()
-                chunk = delta.get("text", "")
-                self.reply_text += chunk
-                self._streamed = True
-                self.current_reply.update(self.reply_text)
-                self.scroll_if_following()
+                self.append_text(delta.get("text", ""))
+            elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                if not self.busy:
+                    self.begin_autonomous_reply()
+                self.append_thinking(delta["thinking"])
         elif kind == "assistant":
             if not self.busy:
                 self.begin_autonomous_reply()
             for block in event.get("message", {}).get("content", []):
                 if isinstance(block, dict) and block.get("type") == "tool_use":
-                    name = block.get("name", "tool")
-                    if block.get("id"):
-                        self._tools[block["id"]] = name
-                    detail = core.tool_summary(block)
-                    label = f"⚙ {name}" + (f"  {detail}" if detail else "")
-                    tool_input = block.get("input") or {}
-                    file_name = (tool_input.get("file_path") or tool_input.get("notebook_path")
-                                 if isinstance(tool_input, dict) else None)
-                    if name in {"Read", "Edit", "Write", "NotebookEdit"} and isinstance(file_name, str):
-                        path = Path(file_name).expanduser()
-                        self.add_file_tool_note(label, path if path.is_absolute() else self.state.cwd / path)
-                    else:
-                        self.add_note(label)
+                    self.add_tool_line(block)
         elif kind == "user":
             for block in event.get("message", {}).get("content", []):
                 if isinstance(block, dict) and block.get("type") == "tool_result":
-                    name = self._tools.pop(block.get("tool_use_id"), "tool")
-                    self.add_note(f"{'✗' if block.get('is_error') else '✓'} {name} completed")
+                    tool_id = block.get("tool_use_id")
+                    self._tools.pop(tool_id, None)
+                    self.running_tools.pop(tool_id, None)
+                    line = self._tool_lines.pop(tool_id, None)
+                    if line is not None and line.is_mounted:
+                        line.finish(block)
         elif kind == "result":
             if not self.busy:
                 if event.get("is_error"):
@@ -2366,26 +2382,35 @@ class ClaudeChatApp(App):
                     return
             interrupted = self.interrupt_requested_at is not None
             self.interrupt_requested_at = None
+            self.finish_thinking()
             # A message sent mid-response that Claude has not answered yet: the
             # turn ended first, so Claude answers it in a follow-up turn.
-            unanswered = self.injection_pending and not self.reply_text and not interrupted
+            unanswered = self.injection_pending and not interrupted
             self.injection_pending = False
             if unanswered:
-                self.current_reply.update("↳ Claude finished its current step first; "
-                                          "it answers this message next.")
-            elif interrupted and not self.reply_text:
-                self.current_reply.update("⏹ Interrupted.")
-            elif not self._streamed or event.get("is_error") and not interrupted:
-                text = event.get("result", "")
-                if text:
-                    self.reply_text = text
-                    self.current_reply.update(text)
-            self.last_response = self.reply_text
+                self.show_reply_text("↳ Claude finished its current step first; "
+                                     "it answers this message next.")
+            elif interrupted:
+                self.close_segment()  # Drop an empty placeholder; the note says why.
+            elif event.get("result") and (not self._streamed or event.get("is_error")):
+                self.show_reply_text(event["result"])
+                self.turn_text = event["result"]
+            elif self.segment_is_placeholder:
+                self.close_segment()
+            self.last_response = self.turn_text
+            for line in self._tool_lines.values():
+                if line.state == "running" and line.is_mounted:
+                    line.finish({"is_error": interrupted, "content": "Interrupted" if interrupted else ""})
+            self._tool_lines.clear()
+            self.running_tools.clear()
             if interrupted:
-                self.add_note("Response interrupted · the session stays ready; "
-                              "background agents keep running.")
+                self.add_note("⏹ Interrupted · the session stays ready; background agents keep running.")
             elif event.get("is_error"):
                 self.add_note("Claude error", "cost")
+            parts = [f"{time.monotonic() - self._started_at:.1f}s"]
+            tokens = self.turn_tokens + self.message_tokens
+            if tokens:
+                parts.append(f"↓ {format_tokens(tokens)} tokens")
             cost = event.get("total_cost_usd")
             if isinstance(cost, (int, float)) and cost >= 0:
                 delta = turn_cost(self.previous_process_total, cost, bool(self.initial_session))
@@ -2393,15 +2418,13 @@ class ClaudeChatApp(App):
                 self.current_process_has_results = True
                 if delta is not None:
                     self.tool_spend += delta
-                    prefix = f"◈ Response ${delta:.4f}  ·  total in this tool ${self.tool_spend:.4f}"
+                    parts.append(f"${delta:.4f} · ${self.tool_spend:.4f} in this tool")
                     if self.starting_balance is not None:
-                        self.add_note(prefix +
-                                      f"  ·  estimated remaining ${self.starting_balance - self.tool_spend:.4f}", "cost")
-                    else:
-                        self.add_billing_note(prefix, "cost")
+                        parts.append(f"~${self.starting_balance - self.tool_spend:.4f} left")
                 else:
-                    self.add_note(f"◈ Claude total ${cost:.4f} · turn cost unavailable after resuming", "cost")
-            self.add_note(f"{time.monotonic() - self._started_at:.1f}s  ·  session {self.state.session_id or '?'}")
+                    parts.append(f"session total ${cost:.4f}")
+            # One quiet line per response; the balance link stays in the status bar.
+            self.add_note("◈ " + "  ·  ".join(parts), "cost")
             self.busy = False
             if self.restart_after_turn and not self.has_running_work():
                 # Settings that need a fresh Claude process (effort, connectors…).
@@ -2532,16 +2555,153 @@ class ClaudeChatApp(App):
                                        model=run.model, effort=run.effort)
             self.stop_process(run.process, force=True)
 
+    def render_history(self, items: list[tuple]) -> None:
+        """Replay a saved session in order, grouping each Claude turn under one label."""
+        area = self.query_one("#conversation", VerticalScroll)
+        in_claude_turn = False
+        for item in items:
+            if item[0] == "user":
+                self.add_message("user", item[1])
+                in_claude_turn = False
+                continue
+            if not in_claude_turn:
+                area.mount(Static("Claude", classes="speaker assistant-label"))
+                in_claude_turn = True
+            if item[0] == "tool":
+                line = ToolLine(item[1], self.state.cwd)
+                if item[2] is not None:
+                    line.finish(item[2])
+                area.mount(line)
+            else:
+                area.mount(ChatMarkdown(item[1], classes="message assistant-message", open_links=False))
+        self.scroll_if_following()
+
+    def refresh_activity(self) -> None:
+        """Claude Code-style live line: what Claude does, for how long, and the plan."""
+        activity = self.query_one("#activity", Static)
+        if not self.busy:
+            if activity.has_class("visible"):
+                activity.remove_class("visible")
+            return
+        frame = SPINNER[int(time.monotonic() * 4) % len(SPINNER)]
+        if self.interrupt_requested_at is not None:
+            verb = "Interrupting"
+        elif self.running_tools:
+            verb = "Running " + tool_name(list(self.running_tools.values())[-1])
+        elif self.thinking is not None:
+            verb = "Thinking"
+        elif self._streamed and self.current_reply is not None:
+            verb = "Writing"
+        else:
+            verb = "Working"
+        details = [f"{int(time.monotonic() - self._started_at)}s"]
+        tokens = self.turn_tokens + self.message_tokens
+        if tokens:
+            details.append(f"↓ {format_tokens(tokens)} tokens")
+        if self.queued_prompts:
+            details.append(f"{len(self.queued_prompts)} queued")
+        details.append("esc to interrupt")
+        line = Text.assemble((frame + " ", "bold #d97757"), (verb + "…", "bold #e8e2dc"),
+                             ("  (" + " · ".join(details) + ")", "#a99e96"))
+        todos = todo_lines(self.todos) if any(
+            isinstance(todo, dict) and todo.get("status") != "completed" for todo in self.todos) else []
+        activity.update(Text("\n").join([line, *todos]))
+        activity.add_class("visible")
+
     def begin_autonomous_reply(self) -> None:
         """Display a follow-up turn triggered by a completed background task."""
-        self.current_reply = self.add_message("assistant", "⠋ Continuing…")
+        self.start_reply("⠋ Continuing…")
         self._generation += 1  # A new turn: stale interrupt timers must not stop it.
-        self.reply_text = ""
-        self._streamed = False
-        self._tools.clear()
-        self._started_at = time.monotonic()
         self.busy = True
         self.update_status()
+
+    # Chronological reply rendering ---------------------------------------------
+
+    def start_reply(self, placeholder: str) -> None:
+        """Open a Claude turn: a speaker label and a placeholder until output arrives."""
+        self.current_reply = self.add_message("assistant", placeholder)
+        self.segment_is_placeholder = True
+        self.reply_text = ""
+        self.turn_text = ""
+        self._streamed = False
+        self._tools.clear()
+        self._tool_lines.clear()
+        self.running_tools.clear()
+        self.thinking = None
+        self.turn_tokens = self.message_tokens = 0
+        self._started_at = time.monotonic()
+
+    def close_segment(self) -> None:
+        """End the current text block so later text appears below what follows."""
+        if self.current_reply is not None and self.segment_is_placeholder and self.current_reply.is_mounted:
+            self.current_reply.remove()
+        self.current_reply = None
+        self.segment_is_placeholder = False
+        self.reply_text = ""
+
+    def text_segment(self) -> ChatMarkdown:
+        if self.current_reply is None:
+            self.current_reply = ChatMarkdown(" ", classes="message assistant-message", open_links=False)
+            self.query_one("#conversation", VerticalScroll).mount(self.current_reply)
+            self.reply_text = ""
+        return self.current_reply
+
+    def show_reply_text(self, text: str) -> None:
+        """Replace the current text block, e.g. with the final result text."""
+        self.finish_thinking()
+        segment = self.text_segment()
+        self.segment_is_placeholder = False
+        self.reply_text = text
+        segment.set_text(text)
+        self.scroll_if_following()
+
+    def append_text(self, chunk: str) -> None:
+        self.finish_thinking()
+        segment = self.text_segment()
+        self.segment_is_placeholder = False
+        self.injection_pending = False  # Claude is writing after the message.
+        self.reply_text += chunk
+        self.turn_text += chunk
+        self._streamed = True
+        segment.set_text(self.reply_text)
+        self.scroll_if_following()
+
+    def append_thinking(self, chunk: str) -> None:
+        if self.thinking is None:
+            self.close_segment()
+            body = Static("", classes="thinking-text")
+            block = Collapsible(body, title="✻ Thinking…", collapsed=True, classes="thinking")
+            self.query_one("#conversation", VerticalScroll).mount(block)
+            self.thinking = (block, body)
+            self.thinking_text = ""
+            self.thinking_started = time.monotonic()
+        self.thinking_text += chunk
+        self.thinking[1].update(self.thinking_text)
+        self.scroll_if_following()
+
+    def finish_thinking(self) -> None:
+        if self.thinking is not None:
+            block, _ = self.thinking
+            block.title = f"✻ Thought for {max(1, round(time.monotonic() - self.thinking_started))}s"
+            self.thinking = None
+
+    def add_tool_line(self, block: dict) -> None:
+        tool_id = block.get("id")
+        if tool_id and tool_id in self._tool_lines:
+            return
+        self.finish_thinking()
+        self.close_segment()
+        if tool_id:
+            self._tools[tool_id] = block.get("name", "tool")
+            self.running_tools[tool_id] = block.get("name", "tool")
+        if block.get("name") == "TodoWrite":
+            self.todos = (block.get("input") or {}).get("todos") or []
+        line = ToolLine(block, self.state.cwd)
+        self.query_one("#conversation", VerticalScroll).mount(line)
+        if tool_id:
+            self._tool_lines[tool_id] = line
+        self.scroll_if_following()
+        self.refresh_activity()
 
     def show_agent_requested_view(self, event: dict) -> None:
         """Open a view without pausing the worker or waiting for the view to close."""
@@ -2984,11 +3144,11 @@ class ClaudeChatApp(App):
         area = self.query_one("#conversation", ConversationScroll)
         area.remove_children()
         area.reset_follow()
-        previous = history(session_id)
+        previous = history_items(session_id)
         if previous:
-            for role, content in previous:
-                self.add_message(role, content)
-            self.add_note(f"{len(previous)} previous messages loaded · session {session_id}"
+            self.render_history(previous)
+            count = sum(item[0] != "tool" for item in previous)
+            self.add_note(f"{count} previous messages loaded · session {session_id}"
                           f" · {self.state.cwd}")
         else:
             self.add_note(f"Session {session_id} · local history unavailable · {self.state.cwd}")

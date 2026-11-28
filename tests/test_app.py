@@ -31,6 +31,7 @@ from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ChoiceP
                                   SessionDetails, history, local_link_path, pasted_image_paths,
                                   shell_command)
 from claude_api_chat.integration_views import McpPanel, SkillsPanel, TerminalPanel
+from claude_api_chat.transcript import ToolLine, history_items, result_summary
 from claude_api_chat.workspace_views import (FilePanel, TaskPanel, WorkspaceSidebar,
                                               load_saved_tasks, save_task_cache, task_duration,
                                               short_task_description, task_kind)
@@ -1595,7 +1596,7 @@ for number, line in enumerate(sys.stdin, 1):
                                        "total_cost_usd": 0.01})
             self.assertFalse(app.busy)
             self.assertIs(app.state.process, worker)
-            self.assertIn("Interrupted", app.current_reply.source)
+            self.assertIn("Interrupted", str(app.query(".tool").last().render()))
             self.assertFalse(any("Claude error" in str(note.render()) for note in app.query(".cost")))
             composer.clear()
             composer.insert("again")
@@ -1628,6 +1629,107 @@ for number, line in enumerate(sys.stdin, 1):
             app.state.process = None
             app.busy = False
             app.action_quit()
+
+    async def test_reply_text_tools_and_thinking_appear_in_the_order_they_happen(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "app.py").write_text("print(1)\n")
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                worker = FakeWorker()
+                app.state.process = worker
+                app.query_one("#composer").insert("fix it")
+                app.action_send()
+                await pilot.pause(0.3)
+                self.assertIn("Working", str(app.query_one("#activity").render()))
+                app.receive_event(worker, {"type": "stream_event", "event": {
+                    "delta": {"type": "thinking_delta", "thinking": "Look at app.py first."}}})
+                app.receive_event(worker, {"type": "stream_event", "event": {
+                    "delta": {"type": "text_delta", "text": "Let me check."}}})
+                app.receive_event(worker, {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "app.py"}},
+                    {"type": "tool_use", "id": "t2", "name": "TodoWrite", "input": {"todos": [
+                        {"content": "Fix bug", "activeForm": "Fixing bug", "status": "in_progress"},
+                        {"content": "Run tests", "status": "pending"}]}}]}})
+                await pilot.pause(0.3)
+                activity = str(app.query_one("#activity").render())
+                self.assertIn("Running TodoWrite", activity)
+                self.assertIn("◐ Fixing bug", activity)
+                app.receive_event(worker, {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "1\tprint(1)", "line_count": 1}]}})
+                app.receive_event(worker, {"type": "stream_event", "event": {
+                    "delta": {"type": "text_delta", "text": "All fixed."}}})
+                app.receive_event(worker, {"type": "result", "result": "All fixed.", "total_cost_usd": 0.01})
+                await pilot.pause()
+                area = app.query_one("#conversation")
+                order = [type(child).__name__ if not isinstance(child, Markdown) else child.source
+                         for child in area.children
+                         if isinstance(child, (Markdown, ToolLine)) or "thinking" in child.classes]
+                self.assertEqual(order[-5:], ["Collapsible", "Let me check.", "ToolLine", "ToolLine",
+                                              "All fixed."])
+                self.assertEqual(app.query_one(".thinking").title[:13], "✻ Thought for")
+                read_line = app.query(ToolLine).first()
+                self.assertEqual(str(read_line.render()).splitlines(),
+                                 ["● Read(app.py)", "  ⎿  Read 1 line"])
+                self.assertEqual(app.last_response, "Let me check.All fixed.")
+                self.assertEqual(len(app.query(".speaker.assistant-label")), 1)
+                self.assertFalse(app.query_one("#activity").has_class("visible"))
+                self.assertEqual(len([note for note in app.query(".cost")
+                                      if "◈" in str(note.render())]), 1)
+                await pilot.click(read_line)
+                await pilot.pause()
+                self.assertIsInstance(app.screen, FilePanel)
+                app.state.process = None
+                app.action_quit()
+
+    async def test_esc_interrupts_a_response(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            app.query_one("#composer").insert("go")
+            app.action_send()
+            await pilot.press("escape")
+            self.assertEqual(json.loads(worker.stdin.getvalue().splitlines()[-1]), {"type": "interrupt"})
+            app.state.process = None
+            app.busy = False
+            app.action_quit()
+
+    async def test_resumed_sessions_replay_text_and_tools_in_order(self):
+        with tempfile.TemporaryDirectory() as root:
+            session_id = str(uuid.uuid4())
+            path = Path(root) / "project" / f"{session_id}.jsonl"
+            path.parent.mkdir()
+            rows = [
+                {"type": "user", "message": {"content": "Ship it"}},
+                {"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "Checking."}]}},
+                {"type": "assistant", "message": {"id": "m1", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make test"}}]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "ok\n3 passed"}]}},
+                {"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": "Shipped."}]}},
+            ]
+            path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+            with patch.object(core, "PROJECTS", Path(root)):
+                items = history_items(session_id)
+                self.assertEqual([item[0] for item in items], ["user", "assistant", "tool", "assistant"])
+                self.assertEqual(result_summary(items[2][1], items[2][2]), "ok  … +1 lines")
+                app = ClaudeChatApp(args(cwd=root))
+                async with app.run_test(size=(100, 30)) as pilot:
+                    await pilot.pause()
+                    app.open_session(session_id)
+                    await pilot.pause()
+                    self.assertEqual(len(app.query(".speaker.assistant-label")), 1)
+                    self.assertIn("Bash(make test)", str(app.query_one(ToolLine).render()))
+                    app.action_quit()
+
+    def test_tool_result_summaries_are_short(self):
+        edit = {"name": "Edit", "input": {"old_string": "a", "new_string": "a\nb"}}
+        self.assertEqual(result_summary(edit, {"content": "updated"}), "Updated · +2 −1 lines")
+        self.assertEqual(result_summary({"name": "Bash"}, {"content": "boom\ntrace", "is_error": True}),
+                         "boom")
+        self.assertEqual(result_summary({"name": "Bash"}, {"content": ""}), "No output")
 
 
 class FakeWorker:

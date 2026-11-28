@@ -58,6 +58,16 @@ def compact_tool_content(content):
     return content
 
 
+def tool_text(content) -> str:
+    """The text of a tool result, which is a string or a list of content blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(item.get("text", "") for item in content
+                         if isinstance(item, dict) and isinstance(item.get("text"), str))
+    return ""
+
+
 def compact_tool_item(item):
     if not isinstance(item, dict):
         return compact_tool_content(item)
@@ -76,6 +86,7 @@ def serialize_block(block) -> dict:
         item["type"] = "tool_use"
     elif isinstance(block, ToolResultBlock):
         item["type"] = "tool_result"
+        item["line_count"] = len(tool_text(item.get("content")).splitlines())
         item["content"] = compact_tool_content(item.get("content"))
     return item
 
