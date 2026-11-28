@@ -525,6 +525,8 @@ def load_session_settings(session_id: str) -> dict:
     settings = {}
     if data.get("permission_mode") in PERMISSION_MODES:
         settings["permission_mode"] = data["permission_mode"]
+    if isinstance(data.get("output_style"), str):
+        settings["output_style"] = data["output_style"]
     for field in ("model", "effort"):
         value = data.get(field)
         if value is None or isinstance(value, str) and (field == "model" or
@@ -541,7 +543,7 @@ def save_session_settings(session_id: str | None, **changes) -> None:
         uuid.UUID(session_id)
     except ValueError:
         return
-    allowed = {"permission_mode", "model", "effort"}
+    allowed = {"permission_mode", "model", "effort", "output_style"}
     changes = {key: value for key, value in changes.items() if key in allowed}
     if not changes:
         return
@@ -704,6 +706,7 @@ class ChatState:
     model_override: bool = False
     effort_override: bool = False
     permission_mode: str | None = None
+    output_style: str | None = None
     default_permission_mode: str = "manual"
     permission_mode_override: bool = False
     max_budget_usd: float | None = None
@@ -783,6 +786,7 @@ def worker_command(state):
     for flag, value in (
         ("--resume", state.session_id), ("--model", state.model),
         ("--effort", state.effort), ("--permission-mode", state.permission_mode),
+        ("--output-style", state.output_style),
         ("--max-budget-usd", state.max_budget_usd),
     ):
         if value is not None:
@@ -917,16 +921,18 @@ def tool_summary(block):
     return ""
 
 
-def parse_question_answer(response: str, options: list[dict]) -> str | list[str]:
-    """Convert one or more option numbers to labels; preserve free text."""
+def parse_question_answer(response: str, options: list[dict]) -> str:
+    """Convert one or more option numbers to labels; preserve free text.
+
+    Claude Code expects one string per question; several choices are joined
+    with ", " as its own question dialog does.
+    """
     try:
         indices = [int(part.strip()) - 1 for part in response.split(",")]
     except ValueError:
         return response
     labels = [options[index]["label"] for index in indices if 0 <= index < len(options)]
-    if not labels:
-        return response
-    return labels[0] if len(labels) == 1 else labels
+    return ", ".join(labels) if labels else response
 
 
 def chat(args):

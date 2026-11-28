@@ -47,7 +47,11 @@ PARALLEL_WORK_GUIDANCE = (
     "finish with a concise summary of what changed. Refer to files as Markdown links with "
     "relative paths, such as [app.py](src/app.py) or [app.py:42](src/app.py:42); the user "
     "can click them to preview the file. Text inside <bash-input> and <bash-stdout> tags "
-    "comes from shell commands the user ran themselves with !; treat it as context.")
+    "comes from shell commands the user ran themselves with !; treat it as context. "
+    "When a choice genuinely belongs to the user (a preference, a trade-off, an unclear "
+    "requirement), ask with AskUserQuestion: offer two to four clear options, put a "
+    "recommended one first, and remember the user can always type a free answer. Continue "
+    "your work with the answer; don't ask about things you can decide or check yourself.")
 # The interface only needs a tool result's status, so keep its copy small.
 MAX_RESULT_PREVIEW_CHARS = 4000
 
@@ -145,6 +149,7 @@ def serialize(message) -> dict | None:
     if isinstance(message, SystemMessage):
         return {"type": "system", "session_id": message.data.get("session_id"),
                 "subtype": message.subtype, "model": message.data.get("model"),
+                "output_style": message.data.get("output_style"),
                 "slash_commands": message.data.get("slash_commands", []),
                 "terminal_slash_commands": message.data.get("terminal_slash_commands", [])}
     return None
@@ -217,6 +222,9 @@ async def run(args) -> None:
         model=args.model,
         effort=args.effort,
         max_budget_usd=args.max_budget_usd,
+        # Highest-precedence settings layer: the style chosen in the interface.
+        settings=(json.dumps({"outputStyle": args.output_style})
+                  if getattr(args, "output_style", None) else None),
         cwd=args.cwd,
         include_partial_messages=True,
         max_buffer_size=MAX_SDK_MESSAGE_BYTES,
@@ -232,7 +240,9 @@ async def run(args) -> None:
     async with ClaudeSDKClient(options=options) as client:
         server_info = await client.get_server_info() if hasattr(client, "get_server_info") else None
         emit({"type": "command_catalog", "commands": (server_info or {}).get("commands", []),
-              "models": (server_info or {}).get("models", [])})
+              "models": (server_info or {}).get("models", []),
+              "output_styles": (server_info or {}).get("available_output_styles", []),
+              "output_style": (server_info or {}).get("output_style")})
 
         loop = asyncio.get_running_loop()
         incoming: asyncio.Queue[str | None] = asyncio.Queue()
@@ -440,6 +450,7 @@ def main() -> int:
     parser.add_argument("--effort")
     parser.add_argument("--permission-mode", default="manual")
     parser.add_argument("--max-budget-usd", type=float)
+    parser.add_argument("--output-style")
     parser.add_argument("--ui-enabled", action="store_true")
     parser.add_argument("--no-keep-awake", action="store_true")
     args = parser.parse_args()

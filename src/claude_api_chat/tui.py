@@ -58,7 +58,10 @@ EFFORT_HELP = {"low": "Fastest answers, minimal thinking", "medium": "Balanced s
                "max": "Maximum reasoning, slowest"}
 # Commands whose arguments have suggestions: the menu stays open after them.
 VALUE_COMMANDS = ("/model", "/effort", "/mode", "/awake", "/auth", "/resume", "/fork", "/cwd",
-                  "/mcp", "/skills")
+                  "/mcp", "/skills", "/output-style")
+STYLE_HELP = {"default": "Claude Code's standard replies", "Explanatory": "Explains its choices as it works",
+              "Learning": "Teaches and leaves small tasks for you", "Concise": "Short, to-the-point replies",
+              "Proactive": "Takes initiative on next steps"}
 MCP_SUBCOMMANDS = (("list", "Show connectors and their status"), ("add", "Add a server"),
                    ("add-json", "Add a server from JSON"), ("remove", "Remove a server"),
                    ("login", "Authenticate a server"), ("logout", "Sign out of a server"),
@@ -171,6 +174,14 @@ class ActionFence(MarkdownFence):
         elif event.button.id == "code-run":
             self.app.open_terminal(shell_command(self.code), auto_run=True)
         event.stop()
+
+
+class CopyButton(Button):
+    """Copies one reply; shown under each of Claude's answers."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__("⧉ Copy", classes="copy-reply", tooltip="Copy this answer")
+        self.text = text
 
 
 class ChatMarkdown(Markdown):
@@ -377,9 +388,14 @@ class ConversationScroll(VerticalScroll):
             self.follow_tail = False
         elif round(new_value) >= self.max_scroll_y:
             self.follow_tail = True
+            self.unseen = False
+
+    unseen = False  # New output arrived while the reader was scrolled up.
 
     def watch_virtual_size(self, old_size, new_size) -> None:
         if new_size.height > old_size.height:
+            if not self.follow_tail:
+                self.unseen = True
             self.follow_end()
 
     def follow_end(self) -> None:
@@ -392,6 +408,7 @@ class ConversationScroll(VerticalScroll):
 
     def reset_follow(self) -> None:
         self.follow_tail = True
+        self.unseen = False
         self.call_after_refresh(self._resume_at_end)
 
     def _resume_at_end(self) -> None:
@@ -497,6 +514,7 @@ class ActionHub(ModalScreen[str | None]):
         ("effort", "Settings", "Reasoning effort", "Choose how deeply Claude thinks", "/effort"),
         ("mode", "Settings", "Permissions", "Ask, accept edits, plan, or allow all", "Shift+Tab"),
         ("cwd", "Settings", "Working directory", "Change the project with /cwd", "/cwd"),
+        ("output-style", "Settings", "Output style", "How Claude writes: explanatory, concise…", "/output-style"),
         ("awake", "Settings", "Keep awake", "Toggle idle-sleep prevention during work", "/awake"),
         ("tasks", "Workspace", "Tasks and plan", "Claude's plan, background tasks and agents", "F3"),
         ("files", "Workspace", "Files", "Browse and preview project files", "F4"),
@@ -1027,36 +1045,116 @@ class ChoicePicker(ModalScreen[str | None]):
 
 
 class QuestionScreen(ModalScreen[str | None]):
-    CSS = """
-    QuestionScreen { align: center middle; background: #10100fcc; }
-    #question-card { width: 80%; max-width: 112; max-height: 80%; border: round #d97757;
-                     background: #242320; padding: 1 2; }
-    #question-options { height: auto; max-height: 14; overflow-y: auto; }
+    """A question from Claude: pick options, or type a free answer.
+
+    Single choice: Enter, a click, or 1–9 answers at once. Multiple choice:
+    Space, Enter, or 1–9 toggles; "Submit" (or Enter in the text box) sends.
     """
 
-    def __init__(self, question: dict, context: str = "") -> None:
+    CSS = """
+    QuestionScreen { align: center middle; background: #10100fcc; }
+    #question-card { width: 84%; max-width: 116; height: auto; max-height: 90%; border: round #d97757;
+                     background: #242320; padding: 1 2; }
+    #question-meta { height: 1; color: #a99e96; }
+    #question-text { color: #f4eee8; text-style: bold; margin: 1 0; }
+    #question-choices { height: auto; max-height: 14; background: #242320; }
+    #question-choices > .option-list--option-highlighted { background: #704b3e; color: #fff4eb; }
+    #question-preview { display: none; height: auto; max-height: 10; margin-top: 1; padding: 0 1;
+                        background: #1c1b19; color: #d6cbc3; }
+    #answer { margin-top: 1; }
+    #question-buttons { height: 1; margin-top: 1; }
+    #question-buttons Button { width: auto; min-width: 0; height: 1; padding: 0; margin-right: 2; }
+    #question-hint { height: 1; color: #8f857e; margin-top: 1; }
+    """
+
+    def __init__(self, question: dict, context: str = "", position: str = "") -> None:
         super().__init__()
         self.question = question
         self.context = context
+        self.position = position
+        self.options = [option for option in question.get("options") or [] if isinstance(option, dict)]
+        self.multiple = bool(question.get("multiSelect")) and bool(self.options)
+        self.selected: set[int] = set()
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="question-card"):
             if self.context:
                 yield Label(self.context, classes="question-context")
-            yield Label(self.question.get("question", "Question from Claude"))
-            options = self.question.get("options", [])
-            lines = [f"{index}. {option.get('label', '')} — {option.get('description', '')}"
-                     for index, option in enumerate(options, 1)]
-            yield Static("\n".join(lines), id="question-options")
-            yield Input(placeholder="Number, comma-separated numbers, or free text", id="answer")
-            yield Button("Answer", id="answer-button", variant="primary")
-            yield Button("Cancel", id="cancel-question")
+            meta = Text()
+            if self.question.get("header"):
+                meta.append(f" {self.question['header']} ", style="bold #171716 on #d9a28c")
+                meta.append("  ")
+            meta.append("Claude asks" + (f" · {self.position}" if self.position else "")
+                        + (" · choose any" if self.multiple else ""), style="#a99e96")
+            yield Static(meta, id="question-meta")
+            yield Label(self.question.get("question", "Question from Claude"), id="question-text")
+            if self.options:
+                yield OptionList(id="question-choices")
+                yield Static(id="question-preview")
+            number = self.question.get("kind") == "number"
+            yield Input(placeholder=("Type a number…" if number else
+                                     "Or type your own answer, then Enter…" if self.options else
+                                     "Type your answer, then Enter…"),
+                        type="number" if number else "text", id="answer")
+            with Horizontal(id="question-buttons"):
+                yield Button("Submit" if self.multiple else "Answer", id="answer-button", variant="primary")
+                yield Button("Skip question", id="cancel-question")
+            yield Static("↑↓ choose · " + ("Space toggles · 1–9 toggle" if self.multiple else
+                                           "Enter or 1–9 answers") + " · Tab to type · Esc skip",
+                         id="question-hint")
 
     def on_mount(self) -> None:
-        self.query_one("#answer", Input).focus()
+        if self.options:
+            self.refresh_choices()
+            self.query_one("#question-choices", OptionList).focus()
+        else:
+            self.query_one("#answer", Input).focus()
+
+    def refresh_choices(self, highlighted: int | None = None) -> None:
+        choices = self.query_one("#question-choices", OptionList)
+        choices.clear_options()
+        for index, option in enumerate(self.options):
+            row = Text(f"{index + 1}. ", style="#a99e96")
+            if self.multiple:
+                row.append("☑ " if index in self.selected else "☐ ",
+                           style="#8ba98b" if index in self.selected else "#a99e96")
+            row.append(str(option.get("label", "")), style="bold #f4eee8")
+            if option.get("description"):
+                row.append("  " + " ".join(str(option["description"]).split()), style="#a99e96")
+            choices.add_option(Option(row))
+        choices.highlighted = highlighted if highlighted is not None else 0
+        self.show_preview()
+
+    def show_preview(self) -> None:
+        index = self.query_one("#question-choices", OptionList).highlighted
+        preview = self.query_one("#question-preview", Static)
+        text = self.options[index].get("preview") if index is not None and index < len(self.options) else None
+        preview.display = bool(text)
+        if text:
+            preview.update(str(text))
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        self.show_preview()
+
+    def choose(self, index: int) -> None:
+        if not 0 <= index < len(self.options):
+            return
+        if self.multiple:
+            self.selected ^= {index}
+            self.refresh_choices(index)
+        else:
+            self.dismiss(str(self.options[index].get("label", "")))
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.choose(event.option_index)
+
+    def answer(self) -> str:
+        labels = [str(self.options[index].get("label", "")) for index in sorted(self.selected)]
+        typed = self.query_one("#answer", Input).value.strip()
+        return ", ".join(filter(None, [*labels, typed]))
 
     def submit_answer(self) -> None:
-        value = self.query_one("#answer", Input).value.strip()
+        value = self.answer()
         if value:
             self.dismiss(value)
 
@@ -1068,6 +1166,74 @@ class QuestionScreen(ModalScreen[str | None]):
             self.dismiss(None)
         else:
             self.submit_answer()
+
+    def on_key(self, event: events.Key) -> None:
+        if isinstance(self.focused, Input) or not self.options:
+            return
+        if event.character and event.character.isdigit() and event.character != "0":
+            self.choose(int(event.character) - 1)
+            event.stop()
+        elif event.key == "space" and self.multiple:
+            highlighted = self.query_one("#question-choices", OptionList).highlighted
+            if highlighted is not None:
+                self.choose(highlighted)
+            event.stop()
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
+class HistorySearch(ModalScreen[str | None]):
+    """Search this project's previous prompts (Ctrl+R)."""
+
+    CSS = """
+    HistorySearch { align: center middle; background: #10100fcc; }
+    #history-card { width: 84%; max-width: 116; height: 70%; max-height: 30;
+                    border: round #d97757; background: #242320; padding: 1 2; }
+    #history-search { height: 1; margin-bottom: 1; padding: 0 1; border: none; background: #34312e; }
+    #history-list { height: 1fr; background: #242320; }
+    #history-list > .option-list--option-highlighted { background: #704b3e; color: #fff4eb; }
+    #history-footer { height: 1; color: #8f857e; }
+    """
+
+    def __init__(self, prompts: list[str]) -> None:
+        super().__init__()
+        self.prompts = prompts
+        self.matches = prompts
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="history-card"):
+            yield Input(placeholder="⌕  Search previous prompts…", id="history-search")
+            yield OptionList(id="history-list")
+            yield Static("↑↓ select · Enter put in the prompt · Esc close", id="history-footer")
+
+    def on_mount(self) -> None:
+        self.refresh_matches("")
+        self.query_one("#history-search", Input).focus()
+
+    def refresh_matches(self, query: str) -> None:
+        needle = query.casefold()
+        self.matches = [prompt for prompt in self.prompts if needle in prompt.casefold()][:200]
+        options = self.query_one("#history-list", OptionList)
+        options.clear_options()
+        for prompt in self.matches:
+            options.add_option(Option(" ".join(prompt.split())[:140]))
+        options.highlighted = 0 if self.matches else None
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.refresh_matches(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        index = self.query_one("#history-list", OptionList).highlighted
+        if index is not None and self.matches:
+            self.dismiss(self.matches[index])
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self.matches[event.option_index])
+
+    def on_key(self, event: events.Key) -> None:
+        if isinstance(self.focused, Input) and event.key in ("up", "down"):
+            options = self.query_one("#history-list", OptionList)
+            (options.action_cursor_up if event.key == "up" else options.action_cursor_down)()
+            event.stop()
 
     def key_escape(self) -> None:
         self.dismiss(None)
@@ -1086,13 +1252,14 @@ class HelpScreen(ModalScreen[None]):
     #help-footer { color: #a99e96; margin-top: 1; }
     """
     LEFT = (("Prompt", None), ("Enter", "Send (or send now)"), ("Shift+Enter", "New line (or Ctrl+O)"),
-            ("Ctrl+T", "Queue for after"), ("↑ ↓", "Prompt history"), ("Esc", "Interrupt Claude"),
+            ("Ctrl+T", "Queue for after"), ("↑ ↓", "Prompt history"), ("Ctrl+R", "Search prompts"),
+            ("Esc", "Interrupt Claude"),
             ("Esc Esc", "Rewind"), ("Ctrl+V", "Paste an image (macOS)"),
             ("Prefixes", None), ("/", "Commands and values"), ("@", "Mention a file"),
             ("!", "Run shell, share output"), ("Drop a file", "Attach an image"))
     RIGHT = (("Navigation", None), ("Ctrl+K", "Actions menu"), ("F2", "Sessions"),
              ("F3", "Tasks and plan"), ("F4", "Files"), ("Shift+Tab", "Permission mode"),
-             ("PgUp PgDn", "Scroll"), ("Click a tool", "Output or diff"),
+             ("PgUp PgDn", "Scroll"), ("Ctrl+End", "Jump to latest"), ("Click a tool", "Output or diff"),
              ("Text", None), ("Mouse select", "Copies it"), ("Alt+C · F8", "Copy prompt text"),
              ("Ctrl+C", "Interrupt, or quit"), ("Ctrl+Q", "Quit"))
 
@@ -1236,6 +1403,15 @@ class ClaudeChatApp(App):
     .billing-note Static { width: auto; height: auto; }
     .billing-note Link { width: auto; height: auto; }
     #activity { display: none; height: auto; max-height: 12; padding: 0 2; background: #171716; }
+    #jump-latest { display: none; height: 1; padding: 0 2; background: #3d3430; color: #fff4eb; }
+    #jump-latest.visible { display: block; }
+    #jump-latest:hover { background: #704b3e; }
+    .turn-footer { width: 100%; max-width: 132; height: 1; }
+    .turn-footer Static { width: auto; }
+    .copy-reply { width: auto; min-width: 0; height: 1; padding: 0; margin-left: 2;
+                  background: #171716; color: #8f857e; }
+    .copy-reply:hover, .copy-reply:focus { background: #34312e; color: #f4eee8; }
+    .qa { margin-top: 0; }
     #activity.visible { display: block; }
     .thinking { width: 100%; max-width: 132; height: auto; margin: 0; padding: 0; border: none;
                 background: transparent; }
@@ -1268,6 +1444,8 @@ class ClaudeChatApp(App):
         Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("ctrl+k", "command_menu", "Commands", priority=True),
         Binding("ctrl+t", "queue", "Queue prompt", show=False, priority=True),
+        Binding("ctrl+r", "history_search", "Search prompts", show=False, priority=True),
+        Binding("ctrl+end", "jump_latest", "Jump to latest", show=False, priority=True),
         Binding("f2", "sessions", "Sessions"),
         Binding("f3", "tasks", "Tasks"),
         Binding("f4", "files", "Files"),
@@ -1318,6 +1496,7 @@ class ClaudeChatApp(App):
         self.slash_choices: list[tuple[str, bool]] = []
         self.file_index: tuple[Path | None, float, list[str]] = (None, 0.0, [])
         self.session_cache: tuple[float, list[tuple[str, str, str]]] = (-60.0, [])
+        self.output_styles: list[str] = []
         self.sdk_commands: set[str] = set()
         self.sdk_descriptions: dict[str, str] = {}
         self.terminal_commands: set[str] = set()
@@ -1382,6 +1561,7 @@ class ClaudeChatApp(App):
         "/export": "Save the conversation as Markdown and copy it",
         "/context": "Show what fills the context window",
         "/shortcuts": "Show keyboard shortcuts (?)",
+        "/output-style": "Choose how Claude writes (explanatory, concise…)",
     }
     CLAUDE_HELP = {
         "/compact": "Summarize the conversation to free context",
@@ -1414,6 +1594,7 @@ class ClaudeChatApp(App):
         with Vertical(id="slash-wrap"):
             yield Static("SLASH COMMANDS  ·  type to filter", id="slash-heading")
             yield OptionList(id="slash-menu")
+        yield Static("↓ New output below · click or Ctrl+End to jump to the latest", id="jump-latest")
         yield Static(id="activity")
         with Horizontal(id="composer-row"):
             yield Static("❯", id="prompt-mark")
@@ -1632,7 +1813,10 @@ class ClaudeChatApp(App):
         self.query_one("#conversation", VerticalScroll).scroll_page_down()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id in ("send", "queue"):
+        if isinstance(event.button, CopyButton):
+            self.copy_selected(event.button.text)
+            self.notify("Answer copied", timeout=2)
+        elif event.button.id in ("send", "queue"):
             self.screen.clear_selection()
             self.action_send(queue=event.button.id == "queue")
             self.query_one("#composer", Composer).focus()
@@ -1733,6 +1917,8 @@ class ClaudeChatApp(App):
             self.choose_model()
         elif action == "effort":
             self.choose_effort()
+        elif action == "output-style":
+            self.choose_output_style()
         elif action == "cwd":
             composer = self.query_one("#composer", Composer)
             composer.load_text("/cwd ")
@@ -1822,9 +2008,10 @@ class ClaudeChatApp(App):
         if field == "model":
             self.active_model = None
         self.save_current_settings()
-        label = {"model": "Model", "effort": "Effort", "permission_mode": "Permission mode"}[field]
+        label = {"model": "Model", "effort": "Effort", "permission_mode": "Permission mode",
+                 "output_style": "Output style"}[field]
         shown = (core.model_label(value, self.model_catalog) if field == "model" else
-                 core.effort_label(value) if field == "effort" else value)
+                 core.effort_label(value) if field == "effort" else value or "default")
         live = ({"type": "set_model", "model": value} if field == "model" else
                 {"type": "set_permission_mode", "mode": value} if field == "permission_mode" else None)
         if live is not None and self.worker_request(live):
@@ -1847,7 +2034,26 @@ class ClaudeChatApp(App):
     def save_current_settings(self) -> None:
         core.save_session_settings(self.state.session_id,
                                    permission_mode=self.state.permission_mode,
-                                   model=self.state.model, effort=self.state.effort)
+                                   model=self.state.model, effort=self.state.effort,
+                                   output_style=self.state.output_style)
+
+    def style_choices(self) -> list[tuple[str, str, str]]:
+        styles = self.output_styles or ["default", *[name for name in STYLE_HELP if name != "default"]]
+        return [(name, name, STYLE_HELP.get(name, "Custom output style")) for name in styles]
+
+    def choose_output_style(self) -> None:
+        current = self.state.output_style or "default"
+        self.push_screen(ChoicePicker("Output style", f"In use: {current} · applies once current work ends",
+                                      self.style_choices(), current),
+                         lambda value: self.output_style_chosen(value) if value else None)
+
+    def output_style_chosen(self, value: str) -> None:
+        known = {name.casefold(): name for name, _, _ in self.style_choices()}
+        name = known.get(value.casefold())
+        if name is None:
+            self.add_note("Output styles: " + ", ".join(known.values()))
+            return
+        self.apply_setting("output_style", None if name == "default" else name)
 
     def action_tasks(self) -> None:
         self.query_one("#workspace-sidebar", WorkspaceSidebar).show_mode("tasks")
@@ -2231,6 +2437,8 @@ class ClaudeChatApp(App):
             return options(self.effort_choices())
         if command == "/mode" and len(words) == 1:
             return options(ModePicker.MODES)
+        if command == "/output-style" and len(words) == 1:
+            return options(self.style_choices())
         if command == "/awake" and len(words) == 1:
             return options([("on", "on", "Prevent idle sleep while Claude works"),
                             ("off", "off", "Allow idle sleep"), ("status", "status", "Show the setting")])
@@ -2498,6 +2706,8 @@ class ClaudeChatApp(App):
         prompt = composer.text.strip()
         if not prompt:
             return
+        # Whatever the reader was looking at, a sent message shows the latest.
+        self.query_one("#conversation", ConversationScroll).reset_follow()
         if "\n" not in prompt and prompt.startswith("/") and not IMAGE_PLACEHOLDER.search(prompt):
             content: str | list = prompt
         else:
@@ -2840,6 +3050,8 @@ class ClaudeChatApp(App):
             if event.get("models"):
                 self.model_catalog = core.save_model_catalog(event["models"])
                 self.update_status()
+            if event.get("output_styles"):
+                self.output_styles = [str(name) for name in event["output_styles"]]
             for item in event.get("commands", []):
                 if isinstance(item, str):
                     name, description = item, ""
@@ -3002,8 +3214,8 @@ class ClaudeChatApp(App):
                         parts.append(f"~${self.starting_balance - self.tool_spend:.4f} left")
                 else:
                     parts.append(f"session total ${cost:.4f}")
-            # One quiet line per response; the balance link stays in the status bar.
-            self.add_note("◈ " + "  ·  ".join(parts), "cost")
+            # One quiet line per response, with a copy button for that answer.
+            self.add_turn_footer("◈ " + "  ·  ".join(parts), self.turn_text)
             self.worker_request({"type": "context_usage"})
             if time.monotonic() - self._started_at > 30 and not interrupted:
                 self.bell()  # Long work finished: tell the user, who may be elsewhere.
@@ -3133,15 +3345,29 @@ class ClaudeChatApp(App):
                                        model=run.model, effort=run.effort)
             self.stop_process(run.process, force=True)
 
+    def add_turn_footer(self, summary: str, reply: str) -> None:
+        row = Horizontal(classes="turn-footer")
+        self.query_one("#conversation", VerticalScroll).mount(row)
+        row.mount(*filter(None, (Static(summary, classes="cost") if summary else None,
+                                 CopyButton(reply) if reply.strip() else None)))
+        self.scroll_if_following()
+
     def render_history(self, items: list[tuple]) -> None:
         """Replay a saved session in order, grouping each Claude turn under one label."""
         area = self.query_one("#conversation", VerticalScroll)
         in_claude_turn = False
-        for item in items:
-            if item[0] == "user":
-                self.add_message("user", item[1])
+        texts: list[str] = []
+        for item in [*items, ("end", "")]:
+            if item[0] in ("user", "end"):
+                if in_claude_turn and texts:
+                    self.add_turn_footer("", "\n\n".join(texts))
+                texts = []
+                if item[0] == "user":
+                    self.add_message("user", item[1])
                 in_claude_turn = False
                 continue
+            if item[0] == "assistant":
+                texts.append(item[1])
             if not in_claude_turn:
                 area.mount(Static("Claude", classes="speaker assistant-label"))
                 in_claude_turn = True
@@ -3154,8 +3380,35 @@ class ClaudeChatApp(App):
                 area.mount(ChatMarkdown(item[1], classes="message assistant-message", open_links=False))
         self.scroll_if_following()
 
+    def action_jump_latest(self) -> None:
+        self.query_one("#conversation", ConversationScroll).reset_follow()
+
+    def on_click(self, event: events.Click) -> None:
+        if getattr(event.widget, "id", None) == "jump-latest":
+            self.action_jump_latest()
+
+    def action_history_search(self) -> None:
+        """Ctrl+R, as in Claude Code: find a previous prompt of this project."""
+        prompts = list(dict.fromkeys(reversed(self.prompt_history)))
+        if not prompts:
+            self.notify("No previous prompts in this project yet.")
+            return
+
+        def chosen(text: str | None) -> None:
+            composer = self.query_one("#composer", Composer)
+            if text is not None:
+                composer.load_text(text)
+                composer.move_cursor(composer.document.end)
+            composer.focus()
+
+        self.push_screen(HistorySearch(prompts), chosen)
+
     def refresh_activity(self) -> None:
         """Claude Code-style live line: what Claude does, for how long, and the plan."""
+        jump = next(iter(self.query("#jump-latest")), None)
+        if jump is not None:
+            area = self.query_one("#conversation", ConversationScroll)
+            jump.set_class(area.unseen and not area.follow_tail, "visible")
         activity = next(iter(self.query("#activity")), None)
         if activity is None:  # Screen still mounting or already closing.
             return
@@ -3333,11 +3586,28 @@ class ClaudeChatApp(App):
         def chosen(value: str | None) -> None:
             if value is None:
                 self.answer_permission(process, event["request_id"], False)
+                if process is self.state.process:
+                    self.add_qa_note(question, None)
                 return
-            answers[question["question"]] = core.parse_question_answer(value, question.get("options", []))
+            answer = core.parse_question_answer(value, question.get("options", []))
+            answers[question["question"]] = answer
+            if process is self.state.process:
+                self.add_qa_note(question, answer)
             self.ask_questions(process, event, index + 1, answers, context)
 
-        self.push_screen(QuestionScreen(question, context), chosen)
+        position = f"question {index + 1} of {len(questions)}" if len(questions) > 1 else ""
+        self.push_screen(QuestionScreen(question, context, position), chosen)
+
+    def add_qa_note(self, question: dict, answer: str | None) -> None:
+        """Keep each question and its answer in the conversation, in order."""
+        self.finish_thinking()
+        self.close_segment()
+        note = Text.assemble(("? ", "bold #d9a28c"), (str(question.get("question", "")), "bold #d6cbc3"),
+                             ("\n  ⎿  ", "#6f6660"),
+                             (answer, "#e0b875") if answer else ("Skipped · Claude continues without it",
+                                                                 "italic #a99e96"))
+        self.query_one("#conversation", VerticalScroll).mount(Static(note, classes="tool qa"))
+        self.scroll_if_following()
 
     def request_approval(self, process: subprocess.Popen, event: dict, context: str = "",
                          cwd: Path | None = None) -> None:
@@ -3375,8 +3645,9 @@ class ClaudeChatApp(App):
                 self.notify("Could not answer the background session.", severity="error")
             return
         if shown:  # Notes belong to the conversation on screen.
-            self.add_note("✓ Answer sent" if answers is not None else
-                          (f"✓ Always allow {always_tool} in this project" if always_tool else
+            if answers is not None:
+                return  # Each answer is already shown beside its question.
+            self.add_note((f"✓ Always allow {always_tool} in this project" if always_tool else
                            "✓ Action allowed" if allowed else
                            f"✗ Denied · told Claude: {message}" if message else "✗ Action denied"))
 
@@ -3602,6 +3873,11 @@ class ClaudeChatApp(App):
                           "· prevents idle sleep; a closed MacBook lid can still put it to sleep.")
         elif command in ("/rewind", "/undo"):
             self.action_rewind()
+        elif command == "/output-style":
+            if not value:
+                self.choose_output_style()
+            else:
+                self.output_style_chosen(value)
         elif command == "/export":
             self.export_conversation(value or None)
         elif command == "/context":
@@ -3687,6 +3963,7 @@ class ClaudeChatApp(App):
         self.state.permission_mode = self.state.default_permission_mode
         self.state.model = self.state.default_model
         self.state.effort = self.state.default_effort
+        self.state.output_style = None
         self.initial_session = None
         self.active_model = None
         self.context_usage = None
@@ -3737,6 +4014,7 @@ class ClaudeChatApp(App):
                             saved.get("model", self.state.default_model))
         self.state.effort = (self.state.default_effort if self.state.effort_override and not run else
                              saved.get("effort", self.state.default_effort))
+        self.state.output_style = None if run else saved.get("output_style")
         self.save_current_settings()
         self.initial_session = session_id
         self.active_model = run.active_model if run else None

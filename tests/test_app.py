@@ -15,7 +15,7 @@ import warnings
 from unittest.mock import patch
 
 from textual import events
-from textual.widgets import Markdown
+from textual.widgets import Input, Markdown
 from claude_api_chat import core
 from claude_api_chat import auth
 from claude_api_chat import agent_worker
@@ -27,7 +27,7 @@ from claude_api_chat.terminal_runner import TerminalRunner
 from claude_api_chat.browser_tools import Browser, server as browser_server
 from claude_api_chat.agent_worker import serialize
 from claude_api_chat.tui import (ActionFence, ActionHub, ApprovalScreen, ChoicePicker,
-                                  ClaudeChatApp, Composer, ConversationScroll,
+                                  ClaudeChatApp, Composer, ConversationScroll, CopyButton,
                                   SessionDetails, history, local_link_path, pasted_image_paths,
                                   shell_command)
 from claude_api_chat.integration_views import McpPanel, SkillsPanel, TerminalPanel
@@ -251,7 +251,8 @@ class TranscriptTests(unittest.TestCase):
     def test_question_answer_numbers_and_free_text(self):
         options = [{"label": "Short"}, {"label": "Detailed"}]
         self.assertEqual(core.parse_question_answer("2", options), "Detailed")
-        self.assertEqual(core.parse_question_answer("1, 2", options), ["Short", "Detailed"])
+        # Claude Code takes one string per question; several choices are comma-joined.
+        self.assertEqual(core.parse_question_answer("1, 2", options), "Short, Detailed")
         self.assertEqual(core.parse_question_answer("another answer", options), "another answer")
 
 
@@ -2060,6 +2061,118 @@ for number, line in enumerate(prompts, 1):
             app.state.process = None
             app.busy = False
             app.action_quit()
+
+    async def test_questions_offer_choices_multiple_answers_and_free_text(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            app.query_one("#composer").insert("plan the release")
+            app.action_send()
+            app.receive_event(worker, {"type": "permission_request", "request_id": 5, "tool": "AskUserQuestion",
+                                       "input": {"questions": [
+                {"question": "Which database?", "header": "Storage", "multiSelect": False, "options": [
+                    {"label": "Postgres (Recommended)", "description": "Mature"},
+                    {"label": "SQLite", "description": "Simple"}]},
+                {"question": "Which targets?", "header": "Targets", "multiSelect": True, "options": [
+                    {"label": "Web"}, {"label": "iOS"}, {"label": "Android"}]},
+                {"question": "Anything else?", "header": "Notes", "options": []}]}})
+            await pilot.pause()
+            self.assertIn("question 1 of 3", str(app.screen.query_one("#question-meta").render()))
+            await pilot.press("2")  # Single choice: answers immediately.
+            await pilot.pause()
+            self.assertIn("choose any", str(app.screen.query_one("#question-meta").render()))
+            await pilot.press("1", "3")
+            await pilot.click("#answer-button")
+            await pilot.pause()
+            self.assertIsInstance(app.screen.focused, Input)  # Open question: a text box.
+            await pilot.press(*"ship before friday", "enter")
+            await pilot.pause()
+            response = json.loads(worker.stdin.getvalue().splitlines()[-1])
+            self.assertTrue(response["allow"])
+            self.assertEqual(response["answers"], {"Which database?": "SQLite",
+                                                   "Which targets?": "Web, Android",
+                                                   "Anything else?": "ship before friday"})
+            notes = [str(note.render()) for note in app.query(".qa")]
+            self.assertEqual(len(notes), 3)
+            self.assertIn("Which targets?", notes[1])
+            self.assertIn("Web, Android", notes[1])
+            app.state.process = None
+            app.busy = False
+            app.action_quit()
+
+    async def test_sending_jumps_to_latest_and_jump_pill_returns_to_bottom(self):
+        app = ClaudeChatApp(args())
+        async with app.run_test(size=(90, 24)) as pilot:
+            area = app.query_one("#conversation", ConversationScroll)
+            for index in range(20):
+                app.add_message("assistant", f"Message {index}\n\n" + "A long line of text. " * 6)
+            await pilot.pause()
+            area.scroll_page_up(animate=False)
+            await pilot.pause()
+            self.assertFalse(area.follow_tail)
+            app.add_message("assistant", "More output while the reader is away.")
+            await pilot.pause(0.4)
+            self.assertTrue(app.query_one("#jump-latest").has_class("visible"))
+            await pilot.press("ctrl+end")
+            await pilot.pause(0.4)
+            self.assertTrue(area.follow_tail)
+            self.assertFalse(app.query_one("#jump-latest").has_class("visible"))
+            area.scroll_page_up(animate=False)
+            await pilot.pause()
+            worker = FakeWorker()
+            app.state.process = worker
+            app.query_one("#composer").insert("a new question")
+            app.action_send()
+            for _ in range(20):
+                await pilot.pause(0.05)
+                if area.is_vertical_scroll_end:
+                    break
+            self.assertTrue(area.follow_tail)
+            self.assertTrue(area.is_vertical_scroll_end)
+            app.state.process = None
+            app.busy = False
+            app.action_quit()
+
+    async def test_copy_buttons_history_search_and_output_style(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(core, "SESSION_MODES", Path(root)):
+            app = ClaudeChatApp(args(cwd=root))
+            async with app.run_test(size=(110, 30)) as pilot:
+                await pilot.pause()
+                worker = FakeWorker()
+                app.state.process = worker
+                app.query_one("#composer").insert("explain the build")
+                app.action_send()
+                app.receive_event(worker, {"type": "stream_event", "event": {
+                    "delta": {"type": "text_delta", "text": "It uses hatch."}}})
+                app.receive_event(worker, {"type": "result", "result": "It uses hatch.", "total_cost_usd": 0.01})
+                await pilot.pause()
+                with patch.object(app, "copy_selected") as copied:
+                    await pilot.click(app.query_one(CopyButton))
+                copied.assert_called_once_with("It uses hatch.")
+                for prompt in ("fix the tests", "explain the build again"):
+                    app.prompt_history.append(prompt)
+                await pilot.press("ctrl+r")
+                await pilot.pause()
+                await pilot.press(*"fix", "enter")
+                await pilot.pause()
+                self.assertEqual(app.query_one("#composer").text, "fix the tests")
+                app.query_one("#composer").clear()
+                app.receive_event(worker, {"type": "command_catalog", "commands": [],
+                                           "output_styles": ["default", "Explanatory", "Concise"]})
+                app.query_one("#composer").load_text("/output-style ")
+                await pilot.pause()
+                self.assertEqual(app.slash_matches, ["/output-style default", "/output-style Explanatory",
+                                                     "/output-style Concise"])
+                app.state.session_id = str(uuid.uuid4())
+                app.busy = False
+                app.command("/output-style concise")
+                self.assertEqual(app.state.output_style, "Concise")
+                self.assertIn("--output-style", core.worker_command(app.state))
+                self.assertEqual(core.load_session_settings(app.state.session_id)["output_style"], "Concise")
+                app.state.process = None
+                app.action_quit()
 
 
 class FakeWorker:
