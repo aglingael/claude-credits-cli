@@ -1891,8 +1891,10 @@ class ClaudeChatApp(App):
             self.skills_command(value)
             return True
         elif command == "/artifacts":
-            self.add_note("Claude.ai artifacts are hosted remotely and cannot be listed with a regular API key. "
-                          "Use /files for local project outputs, or open an artifact link in your browser.")
+            self.add_note("Claude.ai Artifact publishing requires a claude.ai-signed-in Claude Code session; "
+                          "API-key sessions cannot publish, and the Agent SDK has Artifacts off by default. "
+                          "Use /files to preview local HTML and Markdown, or publish them through your own "
+                          "hosting. Existing Claude.ai artifact links can be opened in a browser.")
         elif command == "/session":
             self.action_chosen("session-current")
         elif command == "/fork":
