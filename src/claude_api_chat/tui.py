@@ -1478,7 +1478,9 @@ class ClaudeChatApp(App):
         self.preload_commands = getattr(args, "preload_commands", True)
         self.pick_at_start = args.sessions
         self.starting_balance = args.starting_balance_usd
-        self.tool_spend = 0.0
+        self.tool_spend = 0.0  # Spent in this window since it opened.
+        self.spent_today, self.spent_today_by_session = core.spend_today()
+        self.spend_day = time.strftime("%Y-%m-%d")
         self.previous_process_total: float | None = None
         self.current_process_has_results = False
         self.busy = False
@@ -1553,7 +1555,7 @@ class ClaudeChatApp(App):
         "/clear": "Clear the conversation", "/model": "Choose a Claude model",
         "/effort": "Set thinking effort", "/mode": "Set permission mode",
         "/awake": "Set idle-sleep prevention: on, off, or status",
-        "/cwd": "Change working directory", "/cost": "Show spending in this tool",
+        "/cwd": "Change working directory", "/cost": "Show spending: this session, today, this window",
         "/balance": "Set a starting balance estimate", "/copy": "Copy the last answer",
         "/exit": "Quit Claude Credits CLI", "/menu": "Open the actions window",
         "/fork": "Fork the active session", "/session": "Inspect the active session",
@@ -1671,7 +1673,6 @@ class ClaudeChatApp(App):
             card.remove()
 
     def update_status(self) -> None:
-        session = (self.state.session_id or "new")[:8]
         cwd = self.state.cwd
         normalized = str(cwd).replace("\\", "/")
         if "/.claude/worktrees/" in normalized:
@@ -1679,7 +1680,7 @@ class ClaudeChatApp(App):
             location = f"{project} › {cwd.name}"
         else:
             location = cwd.name or str(cwd)
-            if self.size.width >= 160:
+            if self.size.width >= 190:
                 location = middle_ellipsis(core.display_path(cwd), 56)
         balance = (f"estimated balance ${self.starting_balance - self.tool_spend:.4f}"
                    if self.starting_balance is not None else "")
@@ -1689,11 +1690,16 @@ class ClaudeChatApp(App):
             percent = round(self.context_usage["percentage"])
             context = f"{'⚠ ' if percent >= 80 else ''}ctx {percent}%"
             background = f"  ·  {context}" + background
+        if time.strftime("%Y-%m-%d") != self.spend_day:  # Past midnight: a new day starts.
+            self.refresh_spend_today()
+        # The session's title is in the header and its ID in this tooltip: keep room for money.
         if self.size.width < 120:
-            status = (f"📁 {middle_ellipsis(cwd.name or str(cwd), 24)}  ·  {session}  ·  "
-                      f"${self.tool_spend:.4f}" + (f"  ·  ▶ {working} bg" if working else ""))
+            status = (f"📁 {middle_ellipsis(cwd.name or str(cwd), 12 if self.size.width < 100 else 18)} · "
+                      f"${self.tool_spend:.2f} here · ${self.spent_today:.2f} today"
+                      + (f" · ▶ {working} bg" if working else ""))
         else:
-            status = (f"📁 {location}  ·  session {session}  ·  spent here ${self.tool_spend:.4f}"
+            status = (f"📁 {location}  ·  spent here ${self.tool_spend:.4f}"
+                      f"  ·  today ${self.spent_today:.4f}"
                       + (f"  ·  {balance}" if balance else "") + background)
         # The project stays visible where the prompt is typed, even when narrow.
         self.query_one("#composer-row", Horizontal).border_title = (
@@ -1702,6 +1708,8 @@ class ClaudeChatApp(App):
         status_widget = self.query_one("#status", Static)
         status_widget.update(status)
         status_widget.tooltip = (f"Claude works in: {cwd}\nSession: {self.state.session_id or 'new'}"
+                                 f"\nSpent here (this window): ${self.tool_spend:.4f}"
+                                 f"\nSpent today (all sessions in this tool): ${self.spent_today:.4f}"
                                  + (f"\n{working} other session(s) working in the background"
                                     if working else ""))
         self.query_one("#mode-switch", Button).label = f"{self.state.permission_mode} ▾"
@@ -3241,8 +3249,9 @@ class ClaudeChatApp(App):
                 self.previous_process_total = cost
                 self.current_process_has_results = True
                 if delta is not None:
-                    self.tool_spend += delta
-                    parts.append(f"${delta:.4f} · ${self.tool_spend:.4f} in this tool")
+                    self.count_spend(self.state.session_id, delta)
+                    session_today = self.spent_today_by_session.get(self.state.session_id or "", delta)
+                    parts.append(f"${delta:.4f} · ${session_today:.4f} in this session today")
                     if self.starting_balance is not None:
                         parts.append(f"~${self.starting_balance - self.tool_spend:.4f} left")
                 else:
@@ -3349,7 +3358,7 @@ class ClaudeChatApp(App):
                 run.previous_process_total = cost
                 run.has_results = True
                 if delta is not None:
-                    self.tool_spend += delta
+                    self.count_spend(run.session_id, delta)
             if event.get("is_error"):
                 self.notify(f"“{run.title}” stopped with an error. Open it to see details.",
                             severity="error", timeout=10)
@@ -3377,6 +3386,15 @@ class ClaudeChatApp(App):
             core.save_session_settings(run.session_id, permission_mode=run.permission_mode,
                                        model=run.model, effort=run.effort)
             self.stop_process(run.process, force=True)
+
+    def count_spend(self, session_id: str | None, usd: float) -> None:
+        self.tool_spend += usd
+        core.record_spend(session_id, usd)
+        self.refresh_spend_today()
+
+    def refresh_spend_today(self) -> None:
+        self.spent_today, self.spent_today_by_session = core.spend_today()
+        self.spend_day = time.strftime("%Y-%m-%d")
 
     def add_turn_footer(self, summary: str, reply: str) -> None:
         row = Horizontal(classes="turn-footer")
@@ -3976,7 +3994,9 @@ class ClaudeChatApp(App):
                 return True
             self.start_new_conversation(path)
         elif command == "/cost":
-            prefix = f"Spent in this tool: ${self.tool_spend:.4f}"
+            session_today = self.spent_today_by_session.get(self.state.session_id or "", 0.0)
+            prefix = (f"This session today: ${session_today:.4f} · all sessions today: "
+                      f"${self.spent_today:.4f} · this window: ${self.tool_spend:.4f}")
             if self.starting_balance is not None:
                 self.add_note(prefix +
                               f" · estimated remaining: ${self.starting_balance - self.tool_spend:.4f}")

@@ -35,6 +35,8 @@ SESSION_MODES = user_data_path("claude-credits-cli") / "session-modes"
 LAST_SESSION = user_data_path("claude-credits-cli") / "last-session.json"
 MODEL_CACHE = user_data_path("claude-credits-cli") / "models.json"
 PROMPT_HISTORY = user_data_path("claude-credits-cli") / "prompt-history.jsonl"
+# One line per response cost, shared by every window of this tool.
+SPEND_LEDGER = user_data_path("claude-credits-cli") / "spend.jsonl"
 PERMISSION_MODES = frozenset(("manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions"))
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 # Used until Claude reports its own catalog (first launch, offline start).
@@ -406,6 +408,47 @@ def save_model_catalog(models) -> list[dict]:
     except OSError:
         pass
     return models
+
+
+def record_spend(session_id: str | None, usd: float) -> None:
+    """Remember what a response cost, for "today" totals across sessions."""
+    if usd <= 0:
+        return
+    try:
+        SPEND_LEDGER.parent.mkdir(parents=True, exist_ok=True)
+        with SPEND_LEDGER.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"ts": time.time(), "session_id": session_id, "usd": usd}) + "\n")
+        if SPEND_LEDGER.stat().st_size > 4_000_000:
+            # Keep it small: only recent entries matter, and they are at the end.
+            lines = SPEND_LEDGER.read_text(encoding="utf-8").splitlines(keepends=True)
+            SPEND_LEDGER.write_text("".join(lines[-20_000:]), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def spend_today(now: float | None = None) -> tuple[float, dict[str, float]]:
+    """Today's spending in this tool (local time): the total and per session."""
+    now = time.time() if now is None else now
+    midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+    total, sessions = 0.0, {}
+    try:
+        with SPEND_LEDGER.open(encoding="utf-8") as stream:
+            lines = stream.readlines()
+    except OSError:
+        return total, sessions
+    for line in reversed(lines):  # Newest last: stop at the first entry before today.
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or not isinstance(item.get("usd"), (int, float)):
+            continue
+        if not isinstance(item.get("ts"), (int, float)) or item["ts"] < midnight:
+            break
+        total += item["usd"]
+        if item.get("session_id"):
+            sessions[item["session_id"]] = sessions.get(item["session_id"], 0.0) + item["usd"]
+    return total, sessions
 
 
 def load_prompt_history(cwd: Path, limit: int = 200) -> list[str]:

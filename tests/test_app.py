@@ -266,6 +266,9 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         model_cache = patch.object(core, "MODEL_CACHE", Path(storage.name) / "models.json")
         model_cache.start()
         self.addCleanup(model_cache.stop)
+        ledger = patch.object(core, "SPEND_LEDGER", Path(storage.name) / "spend.jsonl")
+        ledger.start()
+        self.addCleanup(ledger.stop)
         prompt_history = patch.object(core, "PROMPT_HISTORY", Path(storage.name) / "history.jsonl")
         prompt_history.start()
         self.addCleanup(prompt_history.stop)
@@ -2243,6 +2246,31 @@ for number, line in enumerate(prompts, 1):
                 app.receive_event(worker, {"type": "result", "result": "Partial A and more",
                                            "total_cost_usd": 0.01})
                 self.assertEqual(app.last_response, "Partial A and more")
+                app.state.process = None
+                app.action_quit()
+
+    async def test_costs_show_this_session_today_and_all_sessions_today(self):
+        with patch.object(core, "SPEND_LEDGER", Path(tempfile.mkdtemp()) / "spend.jsonl"):
+            yesterday = time.time() - 86400 * 2
+            core.SPEND_LEDGER.write_text(json.dumps({"ts": yesterday, "session_id": "old", "usd": 5.0}) + "\n"
+                                         + json.dumps({"ts": time.time(), "session_id": "other", "usd": 0.5}) + "\n")
+            app = ClaudeChatApp(args())
+            async with app.run_test(size=(160, 30)) as pilot:
+                await pilot.pause()
+                self.assertAlmostEqual(app.spent_today, 0.5)
+                worker = FakeWorker()
+                app.state.process = worker
+                app.receive_event(worker, {"type": "system", "session_id": "11111111-1111-1111-1111-111111111111"})
+                for cost in (0.02, 0.05):
+                    app.query_one("#composer").insert("go")
+                    app.action_send()
+                    app.receive_event(worker, {"type": "result", "result": "ok", "total_cost_usd": cost})
+                footers = [str(note.render()) for note in app.query(".turn-footer .cost")]
+                self.assertIn("$0.0200 · $0.0200 in this session today", footers[0])
+                self.assertIn("$0.0300 · $0.0500 in this session today", footers[1])
+                status = str(app.query_one("#status").render())
+                self.assertIn("spent here $0.0500", status)
+                self.assertIn("today $0.5500", status)
                 app.state.process = None
                 app.action_quit()
 
